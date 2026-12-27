@@ -161,3 +161,61 @@ fn bootstrap_sheets_are_not_mistaken_for_data_sheets() {
         );
     }
 }
+
+#[test]
+fn printed_unpack_py_recovers_the_reference_programs() {
+    // Run the exact unpack.py printed on the bootstrap page against the QR text
+    // decoded by rqrr, with line breaks between tiles (as a person pasting
+    // blocks produces). Base45 uses ASCII space as character 36, so stripping
+    // spaces breaks recovery; this guards against that regression directly.
+    let (enc, _) = archive(0.3);
+    let b = bootstrap::render(
+        &enc.plan.geo,
+        &enc.pages[0].descriptor,
+        enc.pages.len(),
+        &enc.plain_sha256,
+        "test",
+    );
+    let dir = std::env::temp_dir().join(format!("deckle-unpack-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let unpack_path = dir.join("unpack.py");
+    std::fs::write(&unpack_path, bootstrap::UNPACK_PY).unwrap();
+
+    for (file, _, _) in &b.programs {
+        let mut tiles: Vec<_> = b.tiles.iter().filter(|t| t.program == *file).collect();
+        tiles.sort_by_key(|t| t.index);
+        let mut pasted = String::new();
+        for t in &tiles {
+            let text = read_qr(&crop(&b.sheets[t.sheet], t.x, t.y, t.px));
+            pasted.push_str(&text);
+            pasted.push('\n');
+        }
+        assert!(
+            pasted.contains(' '),
+            "{file} Base45 payload should exercise literal space characters"
+        );
+        let tiles_path = dir.join(format!("{file}.tiles.txt"));
+        let out_path = dir.join(file);
+        std::fs::write(&tiles_path, &pasted).unwrap();
+        let status = std::process::Command::new("python3")
+            .arg(&unpack_path)
+            .arg(&tiles_path)
+            .arg(&out_path)
+            .status()
+            .expect("python3 should be available to run unpack.py");
+        assert!(status.success(), "unpack.py failed for {file}");
+        let recovered = std::fs::read(&out_path).unwrap();
+        let expect = if file.starts_with("dkl_ref") {
+            DKL_REF
+        } else {
+            DKL_FEC
+        };
+        assert_eq!(
+            recovered,
+            expect.as_bytes(),
+            "unpack.py did not reproduce {file} byte-identically"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

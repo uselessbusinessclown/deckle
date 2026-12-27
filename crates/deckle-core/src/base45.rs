@@ -25,27 +25,43 @@ pub fn encode(data: &[u8]) -> String {
     out
 }
 
-pub fn decode(text: &str) -> Option<Vec<u8>> {
-    let vals: Option<Vec<usize>> = text
-        .bytes()
-        .map(|b| ALPHABET.iter().position(|&a| a == b))
-        .collect();
-    let vals = vals?;
-    let mut out = Vec::with_capacity(vals.len() * 2 / 3 + 1);
+const DECODE_TABLE: [u8; 128] = {
+    let mut t = [0xFFu8; 128];
     let mut i = 0;
-    while i + 3 <= vals.len() {
-        let n = vals[i] + vals[i + 1] * 45 + vals[i + 2] * 45 * 45;
+    while i < 45 {
+        t[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn decode_byte(b: u8) -> Option<usize> {
+    if b < 128 {
+        let v = DECODE_TABLE[b as usize];
+        if v != 0xFF {
+            return Some(v as usize);
+        }
+    }
+    None
+}
+
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 2 / 3 + 1);
+    let mut chunks = bytes.chunks_exact(3);
+    for c in chunks.by_ref() {
+        let n = decode_byte(c[0])? + decode_byte(c[1])? * 45 + decode_byte(c[2])? * 45 * 45;
         if n > 0xFFFF {
             return None;
         }
         out.push((n >> 8) as u8);
         out.push(n as u8);
-        i += 3;
     }
-    match vals.len() - i {
-        0 => Some(out),
-        2 => {
-            let n = vals[i] + vals[i + 1] * 45;
+    match chunks.remainder() {
+        [] => Some(out),
+        [a, b] => {
+            let n = decode_byte(*a)? + decode_byte(*b)? * 45;
             if n > 0xFF {
                 return None;
             }
@@ -77,5 +93,14 @@ mod tests {
             assert!(text.bytes().all(|b| ALPHABET.contains(&b)), "len {len}");
             assert_eq!(decode(&text).unwrap(), data, "len {len}");
         }
+    }
+
+    #[test]
+    fn rejects_invalid_inputs() {
+        assert!(decode("A").is_none()); // dangling single char
+        assert!(decode("abc").is_none()); // lowercase not in alphabet
+        assert!(decode(":::").is_none()); // > 0xFFFF
+        assert!(decode("::").is_none()); // > 0xFF
+        assert!(decode("ééé").is_none()); // non-ASCII
     }
 }

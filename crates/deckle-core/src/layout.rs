@@ -101,10 +101,10 @@ impl fmt::Display for Ecc {
 
 /// Which ink planes carry payload.
 ///
-/// PLAN.md section 18 specifies an optional colour mode: three binary ink planes
-/// give 3 bits per cell, not 4, because an RGB scanner takes three measurements
-/// and cannot separate a fourth. K is reserved for structure. The mode is
-/// designed but not built, so `Cmy` is rejected rather than silently ignored.
+/// PLAN.md section 18 specifies optional colour modes (`Cm` for 2 bits/cell and
+/// `Cmy` for 3 bits/cell): three bits is the ceiling because an RGB scanner
+/// takes three measurements and cannot separate a fourth. K is reserved for
+/// structure, and black-only (`K`) remains the archival default.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum InkPlanes {
     /// Black only. The default, and the only mode rated for long-term storage.
@@ -188,7 +188,12 @@ impl Paper {
             "legal" => (215.9, 355.6),
             other => {
                 let (a, b) = other.split_once('x')?;
-                (a.trim().parse().ok()?, b.trim().parse().ok()?)
+                let w: f64 = a.trim().parse().ok()?;
+                let h: f64 = b.trim().parse().ok()?;
+                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                    return None;
+                }
+                (w, h)
             }
         };
         Some(Paper {
@@ -233,24 +238,32 @@ pub enum LayoutError {
     CellNotIntegerDots { cell_um: u32, dpi: u32, dots: f64 },
     PageTooSmall(String),
     HeaderTooSmall { need_mm: f64, have_mm: f64 },
+    InvalidConfig(String),
 }
 
 impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LayoutError::CellNotIntegerDots { cell_um, dpi, dots } => write!(
-                f,
-                "cell size {cell_um} um is {dots:.3} device dots at {dpi} dpi; it must be a whole \
-                 number of dots so the render path never resamples (PLAN.md 4.1). \
-                 The nearest whole dot count is {} dots = {:.0} um.",
-                dots.round().max(1.0) as u32,
-                dots.round().max(1.0) * 25400.0 / *dpi as f64
-            ),
+            LayoutError::CellNotIntegerDots { cell_um, dpi, dots } => {
+                if *dpi == 0 {
+                    write!(f, "render dpi must be positive")
+                } else {
+                    write!(
+                        f,
+                        "cell size {cell_um} um is {dots:.3} device dots at {dpi} dpi; it must be a whole \
+                         number of dots so the render path never resamples (PLAN.md 4.1). \
+                         The nearest whole dot count is {} dots = {:.0} um.",
+                        dots.round().max(1.0) as u32,
+                        dots.round().max(1.0) * 25400.0 / *dpi as f64
+                    )
+                }
+            }
             LayoutError::PageTooSmall(s) => write!(f, "page too small: {s}"),
             LayoutError::HeaderTooSmall { need_mm, have_mm } => write!(
                 f,
                 "header band needs {need_mm:.1} mm but only {have_mm:.1} mm is available"
             ),
+            LayoutError::InvalidConfig(s) => write!(f, "invalid configuration: {s}"),
         }
     }
 }
@@ -295,6 +308,23 @@ impl PageGeometry {
         } else {
             (cfg.paper.w_mm, cfg.paper.h_mm)
         };
+        if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0.0 || page_h <= 0.0 {
+            return Err(LayoutError::InvalidConfig(
+                "paper dimensions must be positive finite numbers".into(),
+            ));
+        }
+        if !cfg.margin_mm.is_finite() || cfg.margin_mm < 0.0 {
+            return Err(LayoutError::InvalidConfig(
+                "margin must be a non-negative finite number".into(),
+            ));
+        }
+        if cfg.render_dpi == 0 || cfg.render_dpi > u16::MAX as u32 {
+            return Err(LayoutError::InvalidConfig(format!(
+                "render dpi {} must be in 1..={}",
+                cfg.render_dpi,
+                u16::MAX
+            )));
+        }
 
         // The device dot is the quantum: a cell must be a whole number of them so
         // the render path never resamples (PLAN.md 4.1). The requested size in
@@ -311,6 +341,11 @@ impl PageGeometry {
         }
         // Physical cell size follows the dot count, not the request.
         let cell_mm = n * 25.4 / cfg.render_dpi as f64;
+        if (cell_mm * 1000.0).round() > u16::MAX as f64 {
+            return Err(LayoutError::InvalidConfig(
+                "cell size exceeds descriptor limit (65535 um)".into(),
+            ));
+        }
 
         let data_w = page_w - 2.0 * cfg.margin_mm;
         if data_w <= 20.0 {
@@ -338,6 +373,11 @@ impl PageGeometry {
         // 1:1:3:1:1 signature often enough to mislead orientation.
         let units = (data_w / (280.0 * cell_mm)).round().max(3.0) as usize;
         let fid_cells = 9 * units;
+        if cols > u16::MAX as usize || rows > u16::MAX as usize || fid_cells > u8::MAX as usize {
+            return Err(LayoutError::InvalidConfig(format!(
+                "grid {cols}x{rows} (fiducial {fid_cells}) exceeds descriptor limits"
+            )));
+        }
         if cols < 4 * fid_cells || rows < 4 * fid_cells {
             return Err(LayoutError::PageTooSmall(format!(
                 "{cols}x{rows} cells cannot hold four {fid_cells}-cell finders"
@@ -350,6 +390,11 @@ impl PageGeometry {
         let usable_cells = usable_cells_ink(cols, rows, fid_cells, units, ink);
         let bands = bands_ink(cols, rows, fid_cells, units, ink, BAND_ROWS);
         let codewords: usize = bands.iter().map(|b| b.codewords).sum();
+        if codewords == 0 {
+            return Err(LayoutError::PageTooSmall(format!(
+                "{cols}x{rows} grid has no room for a complete codeword"
+            )));
+        }
 
         let geo = PageGeometry {
             page_w_mm: page_w,
@@ -467,6 +512,21 @@ pub fn in_corner(x: usize, y: usize, cols: usize, rows: usize, f: usize) -> bool
     (x < f || x >= cols - f) && (y < f || y >= rows - f)
 }
 
+/// True when the inclusive rectangle `[x0..=x1] x [y0..=y1]` overlaps any of the
+/// four reserved corner squares.
+#[inline]
+fn rect_in_corner(
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    cols: usize,
+    rows: usize,
+    f: usize,
+) -> bool {
+    (x0 < f || x1 >= cols.saturating_sub(f)) && (y0 < f || y1 >= rows.saturating_sub(f))
+}
+
 /// Sync-mark block origins, derived from grid dimensions alone. The decoder
 /// recomputes this from the page descriptor, so encoder and decoder cannot drift.
 pub fn sync_marks_for(cols: usize, rows: usize, f: usize) -> Vec<(usize, usize)> {
@@ -488,20 +548,10 @@ pub fn sync_marks_ink(
     while sy + SYNC_BLOCK <= rows {
         let mut sx = 0;
         while sx + SYNC_BLOCK <= cols {
-            let clash = ink != InkPlanes::K
-                && (in_reg_strip(cols, rows, f, unit, sx, sy)
-                    || in_reg_strip(
-                        cols,
-                        rows,
-                        f,
-                        unit,
-                        sx + SYNC_BLOCK - 1,
-                        sy + SYNC_BLOCK - 1,
-                    ));
-            if !clash
-                && !in_corner(sx, sy, cols, rows, f)
-                && !in_corner(sx + SYNC_BLOCK - 1, sy + SYNC_BLOCK - 1, cols, rows, f)
-            {
+            let (x1, y1) = (sx + SYNC_BLOCK - 1, sy + SYNC_BLOCK - 1);
+            let clash =
+                ink != InkPlanes::K && rect_in_reg_strip(cols, rows, f, unit, sx, sy, x1, y1);
+            if !clash && !rect_in_corner(sx, sy, x1, y1, cols, rows, f) {
                 marks.push((sx, sy));
             }
             sx += SYNC_PERIOD;
@@ -533,16 +583,13 @@ pub fn cal_patches_for(
         while CAL_OFFSET + gx * CAL_PERIOD + CAL_BLOCK <= cols {
             let x = CAL_OFFSET + gx * CAL_PERIOD;
             let y = CAL_OFFSET + gy * CAL_PERIOD;
+            let (x1, y1) = (x + CAL_BLOCK - 1, y + CAL_BLOCK - 1);
             // A patch that lands on a registration strip would be drawn over an
             // ink mark and destroy it. Whether that happens depends on how the
             // 64-cell lattice lines up with the strips, so it appears at some
             // cell sizes and not others.
-            let clash = in_reg_strip(cols, rows, f, unit, x, y)
-                || in_reg_strip(cols, rows, f, unit, x + CAL_BLOCK - 1, y + CAL_BLOCK - 1);
-            if !clash
-                && !in_corner(x, y, cols, rows, f)
-                && !in_corner(x + CAL_BLOCK - 1, y + CAL_BLOCK - 1, cols, rows, f)
-            {
+            let clash = rect_in_reg_strip(cols, rows, f, unit, x, y, x1, y1);
+            if !clash && !rect_in_corner(x, y, x1, y1, cols, rows, f) {
                 let states = 1usize << ink.count();
                 out.push((x, y, ((gx + gy * 3) % states) as u8));
             }
@@ -584,9 +631,26 @@ pub fn reg_mark_origin(sx: usize, sy: usize, unit: usize, plane: usize) -> (usiz
 
 #[inline]
 fn in_reg_strip(cols: usize, rows: usize, f: usize, u: usize, x: usize, y: usize) -> bool {
+    rect_in_reg_strip(cols, rows, f, u, x, y, x, y)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rect_in_reg_strip(
+    cols: usize,
+    rows: usize,
+    f: usize,
+    u: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> bool {
     let w = REG_UNITS * u;
-    let in_x = (x >= f && x < f + w) || (x >= cols - f - w && x < cols - f);
-    let in_y = y < f || y >= rows - f;
+    let right1 = cols.saturating_sub(f);
+    let right0 = cols.saturating_sub(f + w);
+    let in_x = (x0 < f + w && x1 >= f) || (x0 < right1 && x1 >= right0);
+    let in_y = y0 < f || y1 >= rows.saturating_sub(f);
     in_x && in_y
 }
 
@@ -625,10 +689,11 @@ pub fn is_reserved_ink(
                 x - (x - CAL_OFFSET) % CAL_PERIOD,
                 y - (y - CAL_OFFSET) % CAL_PERIOD,
             );
+            let (x1, y1) = (bx + CAL_BLOCK - 1, by + CAL_BLOCK - 1);
             if bx + CAL_BLOCK <= cols
                 && by + CAL_BLOCK <= rows
-                && !in_corner(bx, by, cols, rows, f)
-                && !in_corner(bx + CAL_BLOCK - 1, by + CAL_BLOCK - 1, cols, rows, f)
+                && !rect_in_corner(bx, by, x1, y1, cols, rows, f)
+                && !rect_in_reg_strip(cols, rows, f, unit, bx, by, x1, y1)
             {
                 return true;
             }
@@ -636,17 +701,28 @@ pub fn is_reserved_ink(
     }
     if x % SYNC_PERIOD < SYNC_BLOCK && y % SYNC_PERIOD < SYNC_BLOCK {
         let (bx, by) = (x - x % SYNC_PERIOD, y - y % SYNC_PERIOD);
+        let (x1, y1) = (bx + SYNC_BLOCK - 1, by + SYNC_BLOCK - 1);
+        let reg_clash =
+            ink != InkPlanes::K && rect_in_reg_strip(cols, rows, f, unit, bx, by, x1, y1);
         return bx + SYNC_BLOCK <= cols
             && by + SYNC_BLOCK <= rows
-            && !in_corner(bx, by, cols, rows, f)
-            && !in_corner(bx + SYNC_BLOCK - 1, by + SYNC_BLOCK - 1, cols, rows, f);
+            && !reg_clash
+            && !rect_in_corner(bx, by, x1, y1, cols, rows, f);
     }
     false
 }
 
 #[inline]
 pub fn is_reserved(geo: &PageGeometry, x: usize, y: usize) -> bool {
-    is_reserved_at(geo.cols, geo.rows, geo.fid_cells, x, y)
+    is_reserved_ink(
+        geo.cols,
+        geo.rows,
+        geo.fid_cells,
+        geo.fid_unit,
+        geo.ink,
+        x,
+        y,
+    )
 }
 
 /// One interleaving band: a run of cell rows carrying its own codewords.
@@ -728,7 +804,6 @@ pub fn usable_cells_ink(cols: usize, rows: usize, f: usize, unit: usize, ink: In
             }
         }
     }
-    let _ = sync_marks_for(cols, rows, f);
     n
 }
 
@@ -758,4 +833,94 @@ pub fn choose_interleave_a(c: usize) -> u32 {
         }
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_paper_and_config_values() {
+        assert!(Paper::parse("0x200").is_none());
+        assert!(Paper::parse("-100x200").is_none());
+        assert!(Paper::parse("NaNx200").is_none());
+        assert!(Paper::parse("infx200").is_none());
+
+        let c = Config {
+            render_dpi: 0,
+            ..Config::default()
+        };
+        assert!(PageGeometry::plan(&c).is_err());
+
+        let c = Config {
+            margin_mm: -1.0,
+            ..Config::default()
+        };
+        assert!(PageGeometry::plan(&c).is_err());
+
+        let c = Config {
+            margin_mm: f64::NAN,
+            ..Config::default()
+        };
+        assert!(PageGeometry::plan(&c).is_err());
+    }
+
+    #[test]
+    fn reserved_mask_matches_placed_structure_exactly() {
+        for ink in [InkPlanes::K, InkPlanes::Cm, InkPlanes::Cmy] {
+            for cell_um in [254u32, 212, 169] {
+                let cfg = Config {
+                    paper: Paper::parse("105x148").unwrap(),
+                    cell_um,
+                    ink_planes: ink,
+                    ..Config::default()
+                };
+                let geo = PageGeometry::plan(&cfg).unwrap();
+                let mut placed = vec![false; geo.cols * geo.rows];
+                for y in 0..geo.rows {
+                    for x in 0..geo.cols {
+                        if in_corner(x, y, geo.cols, geo.rows, geo.fid_cells) {
+                            placed[y * geo.cols + x] = true;
+                        }
+                        if ink != InkPlanes::K
+                            && in_reg_strip(geo.cols, geo.rows, geo.fid_cells, geo.fid_unit, x, y)
+                        {
+                            placed[y * geo.cols + x] = true;
+                        }
+                    }
+                }
+                for &(sx, sy) in &geo.sync_marks {
+                    for dy in 0..SYNC_BLOCK {
+                        for dx in 0..SYNC_BLOCK {
+                            assert!(
+                                !placed[(sy + dy) * geo.cols + sx + dx],
+                                "sync mark ({sx},{sy}) overlapped corner/reg strip"
+                            );
+                            placed[(sy + dy) * geo.cols + sx + dx] = true;
+                        }
+                    }
+                }
+                for &(px, py, _) in &geo.cal_patches {
+                    for dy in 0..CAL_BLOCK {
+                        for dx in 0..CAL_BLOCK {
+                            assert!(
+                                !placed[(py + dy) * geo.cols + px + dx],
+                                "cal patch ({px},{py}) overlapped structure"
+                            );
+                            placed[(py + dy) * geo.cols + px + dx] = true;
+                        }
+                    }
+                }
+                for y in 0..geo.rows {
+                    for x in 0..geo.cols {
+                        assert_eq!(
+                            is_reserved(&geo, x, y),
+                            placed[y * geo.cols + x],
+                            "mismatch at ({x},{y}) ink={ink:?} cell={cell_um}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

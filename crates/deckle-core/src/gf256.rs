@@ -126,11 +126,32 @@ pub fn generator(nsym: usize) -> Vec<u8> {
     g
 }
 
+fn generator_be(nsym: usize) -> Vec<u8> {
+    let mut gen = generator(nsym);
+    gen.reverse(); // big-endian: gen[0] == 1
+    gen
+}
+
+fn cached_generator_be(nsym: usize) -> Option<&'static [u8]> {
+    static CACHE: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    let slots = CACHE.get_or_init(|| (0..256).map(|_| std::sync::OnceLock::new()).collect());
+    slots
+        .get(nsym)
+        .map(|slot| slot.get_or_init(|| generator_be(nsym)).as_slice())
+}
+
 /// Systematic encode: returns the `nsym` parity symbols for `data`,
 /// most-significant first, to be appended to `data`.
 pub fn rs_encode_parity(data: &[u8], nsym: usize) -> Vec<u8> {
-    let mut gen = generator(nsym);
-    gen.reverse(); // big-endian: gen[0] == 1
+    let owned;
+    let gen = match cached_generator_be(nsym) {
+        Some(g) => g,
+        None => {
+            owned = generator_be(nsym);
+            &owned
+        }
+    };
     let mut out = vec![0u8; data.len() + nsym];
     out[..data.len()].copy_from_slice(data);
     for i in 0..data.len() {
@@ -166,16 +187,17 @@ fn syndromes(cw: &[u8], nsym: usize) -> Vec<u8> {
 /// Decode a full codeword in place.
 ///
 /// `erasures` lists positions (0 = first symbol of the codeword) known to be
-/// unreliable. Returns the number of symbols actually altered.
+/// unreliable. Returns the number of symbols actually altered. On failure `cw`
+/// is left untouched.
 pub fn rs_decode(cw: &mut [u8], nsym: usize, erasures: &[usize]) -> Result<usize, RsError> {
     let n = cw.len();
-    if erasures.len() > nsym || nsym == 0 || n > 255 {
+    if nsym == 0 || nsym > n || n > 255 {
         return Err(RsError::TooManyErrors);
     }
     let mut erasures: Vec<usize> = erasures.to_vec();
     erasures.sort_unstable();
     erasures.dedup();
-    if erasures.iter().any(|&p| p >= n) {
+    if erasures.len() > nsym || erasures.iter().any(|&p| p >= n) {
         return Err(RsError::TooManyErrors);
     }
 
@@ -260,6 +282,11 @@ pub fn rs_decode(cw: &mut [u8], nsym: usize, erasures: &[usize]) -> Result<usize
     let mut omega = poly_mul(&synd, &lambda);
     omega.truncate(nsym);
 
+    // Apply corrections to a working copy first so a failed syndrome check
+    // never leaves the caller's codeword partially mutated.
+    let mut cand = [0u8; 255];
+    cand[..n].copy_from_slice(cw);
+
     // Forney, with the locator derivative in product form (unambiguous in GF(2^m)).
     let mut altered = 0usize;
     for (i, &pos) in all_pos.iter().enumerate() {
@@ -278,16 +305,17 @@ pub fn rs_decode(cw: &mut [u8], nsym: usize, erasures: &[usize]) -> Result<usize
         // there is no additional X_i factor.
         let mag = div(poly_eval(&omega, xi_inv), prime);
         if mag != 0 {
-            cw[pos] ^= mag;
+            cand[pos] ^= mag;
             altered += 1;
         }
     }
 
     // A correct decode leaves every syndrome zero. This check is what stops a
     // silent mis-correction from reaching the caller (PLAN.md R6).
-    if syndromes(cw, nsym).iter().any(|&s| s != 0) {
+    if syndromes(&cand[..n], nsym).iter().any(|&s| s != 0) {
         return Err(RsError::TooManyErrors);
     }
+    cw.copy_from_slice(&cand[..n]);
     Ok(altered)
 }
 
@@ -371,6 +399,23 @@ mod tests {
         for i in 0..40 {
             c[i * 5] ^= 0x77;
         }
+        let snapshot = c.clone();
         assert_eq!(rs_decode(&mut c, nsym, &[]), Err(RsError::TooManyErrors));
+        assert_eq!(c, snapshot, "failed decode must leave codeword untouched");
+    }
+
+    #[test]
+    fn deduplicates_erasures_and_rejects_short_codeword() {
+        let nsym = 16;
+        let cw = codeword(239, nsym, 19);
+        let mut c = cw.clone();
+        c[5] ^= 0x42;
+        // 20 duplicate copies of position 5 exceed nsym=16 before deduplication.
+        let dup_erasures = vec![5usize; 20];
+        rs_decode(&mut c, nsym, &dup_erasures).expect("deduped erasures fit in nsym");
+        assert_eq!(c, cw);
+
+        let mut short = vec![0u8; 10];
+        assert_eq!(rs_decode(&mut short, 16, &[]), Err(RsError::TooManyErrors));
     }
 }

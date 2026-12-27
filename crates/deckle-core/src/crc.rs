@@ -20,12 +20,16 @@ static TABLE: [u32; 256] = {
     t
 };
 
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
+pub fn crc32c_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
     for &b in data {
         c = TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
     }
     !c
+}
+
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
 }
 
 #[cfg(test)]
@@ -36,5 +40,13 @@ mod tests {
         assert_eq!(crc32c(b""), 0x0000_0000);
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
+    }
+
+    #[test]
+    fn incremental_matches_one_shot() {
+        let a = b"1234";
+        let b = b"56789";
+        let c = crc32c_update(crc32c(a), b);
+        assert_eq!(c, crc32c(b"123456789"));
     }
 }

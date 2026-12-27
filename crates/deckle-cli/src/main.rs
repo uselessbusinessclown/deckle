@@ -66,7 +66,7 @@ DEGRADE SPEC UNITS
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -77,6 +77,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 struct Opts {
@@ -116,20 +132,50 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 o.cfg.paper = Paper::parse(&v).ok_or(format!("unknown paper size '{v}'"))?;
             }
             "--landscape" => o.cfg.landscape = true,
-            "--margin" => o.cfg.margin_mm = val(&mut i)?.parse().map_err(|_| "bad --margin")?,
-            "--cell" => o.cfg.cell_um = val(&mut i)?.parse().map_err(|_| "bad --cell")?,
-            "--dpi" => o.cfg.render_dpi = val(&mut i)?.parse().map_err(|_| "bad --dpi")?,
+            "--margin" => {
+                let v: f64 = val(&mut i)?.parse().map_err(|_| "bad --margin")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--margin must be a non-negative finite number".into());
+                }
+                o.cfg.margin_mm = v;
+            }
+            "--cell" => {
+                let v: u32 = val(&mut i)?.parse().map_err(|_| "bad --cell")?;
+                if v == 0 {
+                    return Err("--cell must be positive".into());
+                }
+                o.cfg.cell_um = v;
+            }
+            "--dpi" => {
+                let v: u32 = val(&mut i)?.parse().map_err(|_| "bad --dpi")?;
+                if v == 0 {
+                    return Err("--dpi must be positive".into());
+                }
+                o.cfg.render_dpi = v;
+            }
             "--ecc" => {
                 let v = val(&mut i)?;
                 o.cfg.ecc = Ecc::parse(&v).ok_or(format!("bad --ecc '{v}', use L M Q or H"))?;
             }
-            "--parity" => o.cfg.parity_ratio = val(&mut i)?.parse().map_err(|_| "bad --parity")?,
+            "--parity" => {
+                let v: f64 = val(&mut i)?.parse().map_err(|_| "bad --parity")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--parity must be a non-negative finite number".into());
+                }
+                o.cfg.parity_ratio = v;
+            }
             "--ink" => {
                 let v = val(&mut i)?;
                 o.cfg.ink_planes =
-                    InkPlanes::parse(&v).ok_or(format!("bad --ink '{v}', use k or cmy"))?;
+                    InkPlanes::parse(&v).ok_or(format!("bad --ink '{v}', use k, cm or cmy"))?;
             }
-            "--format" => o.format = val(&mut i)?,
+            "--format" => {
+                let v = val(&mut i)?.to_ascii_lowercase();
+                if !matches!(v.as_str(), "png" | "pdf" | "both") {
+                    return Err(format!("bad --format '{v}', use png, pdf or both"));
+                }
+                o.format = v;
+            }
             "--out" => o.out = Some(PathBuf::from(val(&mut i)?)),
             "--degrade" => o.degrade = val(&mut i)?,
             "--json" => o.json = true,
@@ -147,18 +193,22 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 }
 
 fn read_files(paths: &[PathBuf]) -> Result<Vec<FileEntry>, String> {
-    paths
-        .iter()
-        .map(|p| {
-            Ok(FileEntry {
-                name: p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "unnamed".into()),
-                data: std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?,
-            })
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unnamed".into());
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "duplicate input filename '{name}'; deckle stores filenames without directories"
+            ));
+        }
+        let data = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        out.push(FileEntry { name, data });
+    }
+    Ok(out)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -208,7 +258,7 @@ fn est_json(e: &Estimate) -> String {
         p.geo.ecc,
         e.warnings
             .iter()
-            .map(|w| format!("\"{}\"", w.replace('"', "'")))
+            .map(|w| format!("\"{}\"", json_escape(w)))
             .collect::<Vec<_>>()
             .join(",")
     )
@@ -262,8 +312,7 @@ fn print_estimate(e: &Estimate, json: bool) {
             .floor() as usize;
         println!(
             "Loss tolerance     any {} of {} sheets may be destroyed or missing",
-            tol.max(0),
-            p.pages
+            tol, p.pages
         );
     }
     println!("Ink                {}", e.plan.geo.ink.label());
@@ -284,18 +333,33 @@ fn cmd_encode(o: &Opts) -> Result<(), String> {
     let out = o.out.clone().ok_or("encode needs --out DIR")?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let files = read_files(&o.inputs)?;
+    let input_bytes: usize = files.iter().map(|f| f.data.len()).sum();
     let enc = doc::encode(&o.cfg, &files).map_err(|e| e.to_string())?;
     let geo = &enc.plan.geo;
 
-    let mut rendered = Vec::with_capacity(enc.pages.len());
-    let mut for_pdf: Vec<pdf::Page> = Vec::with_capacity(enc.pages.len());
-    for p in &enc.pages {
+    let want_png = o.format != "pdf";
+    let want_pdf = o.format != "png";
+    let mut for_pdf: Vec<pdf::Page> = if want_pdf {
+        Vec::with_capacity(enc.pages.len())
+    } else {
+        Vec::new()
+    };
+    for (i, p) in enc.pages.iter().enumerate() {
         let (scan, black) = p.render_masked(geo);
-        for_pdf.push(match (&scan.rgb, &black) {
-            (Some(rgb), Some(k)) => pdf::Page::indexed_cmyk(rgb, k),
-            _ => pdf::Page::Mono(scan.structure.clone()),
-        });
-        rendered.push(scan);
+        if want_png {
+            let path = out.join(format!("page-{:03}.png", i + 1));
+            match &scan.rgb {
+                Some(c) => c.write_png(&path),
+                None => scan.structure.write_png(&path),
+            }
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        if want_pdf {
+            for_pdf.push(match (&scan.rgb, &black) {
+                (Some(rgb), Some(k)) => pdf::Page::indexed_cmyk(rgb, k),
+                _ => pdf::Page::Mono(scan.structure),
+            });
+        }
     }
     let boot = if o.bootstrap {
         bootstrap::render_sheets(
@@ -308,42 +372,35 @@ fn cmd_encode(o: &Opts) -> Result<(), String> {
     } else {
         Vec::new()
     };
+    let boot_len = boot.len();
 
-    if o.format != "pdf" {
-        for (i, s) in rendered.iter().enumerate() {
-            let path = out.join(format!("page-{:03}.png", i + 1));
-            match &s.rgb {
-                Some(c) => c.write_png(&path),
-                None => s.structure.write_png(&path),
-            }
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+    if want_png {
         for (i, img) in boot.iter().enumerate() {
             let path = out.join(format!("bootstrap-{:03}.png", i + 1));
             img.write_png(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    if o.format != "png" {
+    if want_pdf {
         // The bootstrap sheets go last, so they end up on top when the stack is
         // turned face up.
-        let mut all = for_pdf;
-        all.extend(boot.iter().cloned().map(pdf::Page::Mono));
+        for_pdf.extend(boot.into_iter().map(pdf::Page::Mono));
         let path = out.join("archive.pdf");
-        pdf::write_pages(&path, &all, geo.page_w_mm, geo.page_h_mm)
+        pdf::write_pages(&path, &for_pdf, geo.page_w_mm, geo.page_h_mm)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
 
-    let e = doc::estimate(&o.cfg, &files).map_err(|e| e.to_string())?;
+    let e = enc.estimate(input_bytes);
     if o.json {
+        let out_str = out.to_string_lossy();
         println!(
             "{{\"pages\":{},\"bootstrap_pages\":{},\"doc_uuid\":\"{}\",\
 \"plain_sha256\":\"{}\",\"out\":\"{}\",\"estimate\":{}}}",
             enc.pages.len(),
-            boot.len(),
+            boot_len,
             hex(&enc.doc_uuid),
             hex(&enc.plain_sha256),
-            out.display(),
+            json_escape(&out_str),
             est_json(&e)
         );
     } else {
@@ -354,10 +411,10 @@ fn cmd_encode(o: &Opts) -> Result<(), String> {
         println!(
             "Wrote              {} data sheet(s) + {} bootstrap sheet(s) to {}",
             enc.pages.len(),
-            boot.len(),
+            boot_len,
             out.display()
         );
-        if boot.is_empty() {
+        if boot_len == 0 {
             println!();
             println!("WARNING: no bootstrap page. Without it these sheets can only be read");
             println!("         by deckle itself. Drop --no-bootstrap for a real archive.");
@@ -398,14 +455,16 @@ fn cmd_decode(o: &Opts) -> Result<(), String> {
         }
     })?;
     rec.pages_failed = failed;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for f in &rec.files {
-        let name = Path::new(&f.name)
-            .file_name()
-            .map(|s| s.to_owned())
-            .ok_or_else(|| format!("refusing to write suspicious name '{}'", f.name))?;
-        let path = out.join(name);
-        std::fs::write(&path, &f.data).map_err(|e| format!("{}: {e}", path.display()))?;
+    if rec.hash_ok {
+        std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        for f in &rec.files {
+            let name = Path::new(&f.name)
+                .file_name()
+                .map(|s| s.to_owned())
+                .ok_or_else(|| format!("refusing to write suspicious name '{}'", f.name))?;
+            let path = out.join(name);
+            std::fs::write(&path, &f.data).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
     if o.json {
         println!(
@@ -422,7 +481,11 @@ fn cmd_decode(o: &Opts) -> Result<(), String> {
             rec.hash_ok,
             rec.files
                 .iter()
-                .map(|f| format!("{{\"name\":\"{}\",\"bytes\":{}}}", f.name, f.data.len()))
+                .map(|f| format!(
+                    "{{\"name\":\"{}\",\"bytes\":{}}}",
+                    json_escape(&f.name),
+                    f.data.len()
+                ))
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -448,8 +511,10 @@ fn cmd_decode(o: &Opts) -> Result<(), String> {
             "Plaintext hash     {}",
             if rec.hash_ok { "verified" } else { "MISMATCH" }
         );
-        for f in &rec.files {
-            println!("Wrote              {} ({} bytes)", f.name, f.data.len());
+        if rec.hash_ok {
+            for f in &rec.files {
+                println!("Wrote              {} ({} bytes)", f.name, f.data.len());
+            }
         }
     }
     if !rec.hash_ok {
@@ -652,7 +717,7 @@ fn cmd_simulate(o: &Opts) -> Result<(), String> {
                     "{{\"ok\":false,\"pages\":{},\"pages_failed\":{},\"error\":\"{}\"}}",
                     n_pages,
                     failed.len(),
-                    e.replace('"', "'").replace('\n', " ")
+                    json_escape(&e)
                 );
             }
             for f in &failed {
@@ -660,5 +725,36 @@ fn cmd_simulate(o: &Opts) -> Result<(), String> {
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_string()).collect()
+    }
+
+    #[test]
+    fn json_escape_handles_special_chars() {
+        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(json_escape("line1\nline2\t\x00"), "line1\\nline2\\t\\u0000");
+    }
+
+    #[test]
+    fn parse_validates_format_ink_and_numeric_bounds() {
+        assert!(parse(&s(&["encode", "a.bin", "--format", "jpg"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--format", "PDF"])).is_ok());
+        assert!(parse(&s(&["encode", "a.bin", "--margin", "-1"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--margin", "NaN"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--parity", "-0.1"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--parity", "NaN"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--dpi", "0"])).is_err());
+        assert!(parse(&s(&["encode", "a.bin", "--cell", "0"])).is_err());
+        let ink_err = parse(&s(&["encode", "a.bin", "--ink", "rgb"]))
+            .err()
+            .unwrap();
+        assert!(ink_err.contains("cm"), "expected cm in error: {ink_err}");
     }
 }
