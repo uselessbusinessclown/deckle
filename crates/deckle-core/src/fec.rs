@@ -70,6 +70,9 @@ pub fn decode_group(
 ) -> Result<usize, FecError> {
     let d = data.len();
     let p = parity.len();
+    if d + p > MAX_GROUP {
+        return Err(FecError::Singular);
+    }
     let missing: Vec<usize> = (0..d).filter(|&i| data[i].is_none()).collect();
     if missing.is_empty() {
         return Ok(0);
@@ -97,12 +100,18 @@ pub fn decode_group(
     // Reduce: parity_i = sum_j A[i][j] * data_j. Move known data terms to the
     // right-hand side, leaving an m x m system in the missing blocks.
     let mut mat = vec![vec![0u8; m]; m];
-    let mut rhs = vec![vec![0u8; len]; m];
+    let mut rhs = Vec::with_capacity(m);
     for (r, &pi) in rows.iter().enumerate() {
         let mut acc = parity[pi].clone().unwrap();
+        if acc.len() != len {
+            return Err(FecError::Singular);
+        }
         for j in 0..d {
             let c = cauchy(pi, j, p);
             if let Some(known) = &data[j] {
+                if known.len() != len {
+                    return Err(FecError::Singular);
+                }
                 if c != 0 {
                     for (a, &b) in acc.iter_mut().zip(known.iter()) {
                         *a ^= mul(c, b);
@@ -110,7 +119,7 @@ pub fn decode_group(
                 }
             }
         }
-        rhs[r] = acc;
+        rhs.push(acc);
         for (cidx, &j) in missing.iter().enumerate() {
             mat[r][cidx] = cauchy(pi, j, p);
         }

@@ -129,6 +129,9 @@ def main(argv):
     i = 0
     while i < len(argv):
         if argv[i] in ("-o", "--out"):
+            if i + 1 >= len(argv):
+                sys.stderr.write("%s needs a value\n" % argv[i])
+                return 2
             i += 1
             outdir = argv[i]
         elif argv[i] in ("-h", "--help"):
@@ -141,7 +144,8 @@ def main(argv):
         print(__doc__)
         return 2
 
-    raw = open(path, 'rb').read()
+    with open(path, 'rb') as fh:
+        raw = fh.read()
     if raw[:4] != b'DKLB':
         sys.stderr.write("%s is not a block file from dkl_ref.py\n" % path)
         return 2
@@ -177,6 +181,9 @@ def main(argv):
     payload = b''.join(data)[:payload_len]
     if comp == 1:
         payload = zlib.decompressobj(-15).decompress(payload)
+    elif comp != 0:
+        sys.stderr.write("unknown compression id %d\n" % comp)
+        return 1
     ok = hashlib.sha256(payload).digest()[:8] == sha_pre
     files = parse_manifest(payload)
     if files is None:
@@ -184,8 +191,13 @@ def main(argv):
         return 1
     os.makedirs(outdir, exist_ok=True)
     for name, blob in files:
-        p = os.path.join(outdir, os.path.basename(name))
-        open(p, 'wb').write(blob)
+        base = os.path.basename(name)
+        if not base or base in ('.', '..'):
+            sys.stderr.write("refusing to write suspicious name %r\n" % (name,))
+            return 1
+        p = os.path.join(outdir, base)
+        with open(p, 'wb') as fh:
+            fh.write(blob)
         sys.stderr.write("wrote %s (%d bytes)\n" % (p, len(blob)))
     sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
     return 0 if ok else 1

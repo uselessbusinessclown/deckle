@@ -43,7 +43,8 @@ M64 = (1 << 64) - 1
 
 def read_image(path):
     """Return (width, height, bytearray of 8-bit grey)."""
-    raw = open(path, 'rb').read()
+    with open(path, 'rb') as fh:
+        raw = fh.read()
     if raw[:8] == b'\x89PNG\r\n\x1a\n':
         return _read_png(raw)
     if raw[:2] in (b'P5', b'P6'):
@@ -118,7 +119,7 @@ def _read_png(raw):
             for i in range(stride):
                 a = cur[i - nch] if i >= nch else 0
                 cur[i] = (row[i] + ((a + prev[i]) >> 1)) & 255
-        else:
+        elif f == 4:
             cur = bytearray(stride)
             for i in range(stride):
                 a = cur[i - nch] if i >= nch else 0
@@ -128,11 +129,15 @@ def _read_png(raw):
                 pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
                 pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
                 cur[i] = (row[i] + pr) & 255
+        else:
+            raise SystemExit("unsupported PNG filter %d" % f)
         out[o:o + stride] = cur
         o += stride
         prev = cur
     if nch == 1:
         return w, h, out
+    if nch == 2:
+        return w, h, bytearray(out[0::2])
     grey = bytearray(w * h)
     for i in range(w * h):
         r, g, b = out[i * nch], out[i * nch + 1], out[i * nch + 2]
@@ -186,6 +191,8 @@ def poly_eval(p, x):
 def rs_decode(cw, nsym):
     """Correct up to nsym//2 symbol errors in place. True on success."""
     n = len(cw)
+    if nsym <= 0 or nsym > n or n > 255:
+        return False
     synd = []
     for i in range(nsym):
         x = gpow(2, i)
@@ -226,6 +233,7 @@ def rs_decode(cw, nsym):
     for x in xs:
         lam = poly_mul(lam, [1, x])
     omega = poly_mul(synd, lam)[:nsym]
+    cand = bytearray(cw)
     for i, p in enumerate(pos):
         xi_inv = ginv(xs[i])
         prime = 1
@@ -235,14 +243,15 @@ def rs_decode(cw, nsym):
         if prime == 0:
             return False
         mag = gmul(poly_eval(omega, xi_inv), ginv(prime))
-        cw[p] ^= mag
+        cand[p] ^= mag
     for i in range(nsym):
         x = gpow(2, i)
         acc = 0
-        for c in cw:
+        for c in cand:
             acc = gmul(acc, x) ^ c
         if acc:
             return False
+    cw[:] = cand
     return True
 
 
@@ -296,14 +305,18 @@ def in_corner(x, y, cols, rows, f):
     return (x < f or x >= cols - f) and (y < f or y >= rows - f)
 
 
+def rect_in_corner(x0, y0, x1, y1, cols, rows, f):
+    return (x0 < f or x1 >= cols - f) and (y0 < f or y1 >= rows - f)
+
+
 def is_reserved(cols, rows, f, x, y):
     if in_corner(x, y, cols, rows, f):
         return True
     if x % SYNC_PERIOD < SYNC_BLOCK and y % SYNC_PERIOD < SYNC_BLOCK:
         bx, by = x - x % SYNC_PERIOD, y - y % SYNC_PERIOD
         return (bx + SYNC_BLOCK <= cols and by + SYNC_BLOCK <= rows
-                and not in_corner(bx, by, cols, rows, f)
-                and not in_corner(bx + SYNC_BLOCK - 1, by + SYNC_BLOCK - 1, cols, rows, f))
+                and not rect_in_corner(bx, by, bx + SYNC_BLOCK - 1, by + SYNC_BLOCK - 1,
+                                       cols, rows, f))
     return False
 
 
@@ -313,8 +326,8 @@ def sync_marks(cols, rows, f):
     while sy + SYNC_BLOCK <= rows:
         sx = 0
         while sx + SYNC_BLOCK <= cols:
-            if (not in_corner(sx, sy, cols, rows, f)
-                    and not in_corner(sx + SYNC_BLOCK - 1, sy + SYNC_BLOCK - 1, cols, rows, f)):
+            if not rect_in_corner(sx, sy, sx + SYNC_BLOCK - 1, sy + SYNC_BLOCK - 1,
+                                  cols, rows, f):
                 out.append((sx, sy))
             sx += SYNC_PERIOD
         sy += SYNC_PERIOD
@@ -393,7 +406,7 @@ class Img:
         return self.px[y * self.w + x]
 
     def sample(self, fx, fy):
-        x0, y0 = int(fx), int(fy)
+        x0, y0 = math.floor(fx), math.floor(fy)
         dx, dy = fx - x0, fy - y0
         a = self.at(x0, y0)
         b = self.at(x0 + 1, y0)
@@ -659,7 +672,7 @@ def locate_br(img, cx, cy, unit):
             return None
         s += img.sample(x, y)
     ring = s / len(pts)
-    if ring - core < 90 or core > ring * 0.45:
+    if ring < 40 or core > ring * 0.55 or ring - core < ring * 0.25:
         return None
     r = refine_dark(img, px, py, unit * 3.0)
     return r if r else (px, py)
@@ -737,9 +750,8 @@ def decode_page(img, verbose=False):
             continue
         thr = Threshold(cur)
         for tl, tr, bl, unit in orient_candidates(finders):
-            br = locate_br(cur, tr[0] + bl[0] - tl[0], tr[1] + bl[1] - tl[1], unit)
-            if br is None:
-                continue
+            br_pred = (tr[0] + bl[0] - tl[0], tr[1] + bl[1] - tl[1])
+            br = locate_br(cur, br_pred[0], br_pred[1], unit) or br_pred
             h = homography([(0, 0), (1, 0), (0, 1), (1, 1)], [tl, tr, bl, br])
             if h is None:
                 continue
@@ -749,12 +761,13 @@ def decode_page(img, verbose=False):
             d = read_descriptor(cur, thr, h, aspect, span_x, unit)
             if d is None:
                 continue
+            if d['cols'] <= d['fid'] or d['rows'] <= d['fid']:
+                continue
             if d['ink_planes'] != 0:
                 return None, (
-                    "this page is in colour mode (three ink planes), which this\n"
-                    "  decoder does not read. Colour archives are not rated for\n"
-                    "  long-term storage for exactly this reason - use deckle, or\n"
-                    "  re-print the archive in black only.")
+                    "this page is in colour mode, which this decoder does not\n"
+                    "  read. Colour archives are not rated for long-term storage\n"
+                    "  for exactly this reason - use deckle, or re-print in black.")
             if verbose:
                 sys.stderr.write("  page %d/%d, %dx%d cells, RS(255,%d)%s\n"
                                  % (d['page'] + 1, d['pages'], d['cols'], d['rows'],
@@ -882,9 +895,15 @@ def main(argv):
     i = 0
     while i < len(argv):
         if argv[i] in ("-o", "--out"):
+            if i + 1 >= len(argv):
+                sys.stderr.write("%s needs a value\n" % argv[i])
+                return 2
             i += 1
             outdir = argv[i]
         elif argv[i] == "--blocks":
+            if i + 1 >= len(argv):
+                sys.stderr.write("--blocks needs a value\n")
+                return 2
             i += 1
             blocks_out = argv[i]
         elif argv[i] in ("-h", "--help"):
@@ -927,14 +946,14 @@ def main(argv):
         write_blocks(blocks_out or "blocks.bin", desc, blocks)
         return 1
 
+    if desc['encryption'] != 0:
+        sys.stderr.write("this archive is encrypted; decrypt the stream after recovery\n")
+        return 1
     payload = b''.join(blocks[i][0] for i in range(nd))[:desc['payload_len']]
     if desc['compression'] == 1:
         payload = zlib.decompressobj(-15).decompress(payload)
     elif desc['compression'] != 0:
         sys.stderr.write("unknown compression id %d\n" % desc['compression'])
-        return 1
-    if desc['encryption'] != 0:
-        sys.stderr.write("this archive is encrypted; decrypt the stream after recovery\n")
         return 1
 
     digest = hashlib.sha256(payload).digest()
@@ -945,8 +964,13 @@ def main(argv):
         return 1
     os.makedirs(outdir, exist_ok=True)
     for name, data in files:
-        p = os.path.join(outdir, os.path.basename(name))
-        open(p, 'wb').write(data)
+        base = os.path.basename(name)
+        if not base or base in ('.', '..'):
+            sys.stderr.write("refusing to write suspicious name %r\n" % (name,))
+            return 1
+        p = os.path.join(outdir, base)
+        with open(p, 'wb') as fh:
+            fh.write(data)
         sys.stderr.write("wrote %s (%d bytes)\n" % (p, len(data)))
     sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
     return 0 if ok else 1

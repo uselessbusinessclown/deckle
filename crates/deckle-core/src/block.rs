@@ -12,7 +12,7 @@
 //! recovered codeword identifies and validates itself without the page
 //! descriptor and without any other block.
 
-use crate::crc::crc32c;
+use crate::crc::{crc32c, crc32c_update};
 use crate::gf256::{rs_decode, rs_encode_parity, RsError};
 use crate::layout::{Ecc, BLOCK_HEADER, RS_N};
 
@@ -43,10 +43,8 @@ impl Block {
         msg[0..3].copy_from_slice(&self.index.to_le_bytes()[0..3]);
         msg[3] = self.flags;
         msg[BLOCK_HEADER..].copy_from_slice(&self.payload);
-        let mut crc_input = Vec::with_capacity(4 + self.payload.len());
-        crc_input.extend_from_slice(&msg[0..4]);
-        crc_input.extend_from_slice(&self.payload);
-        msg[4..8].copy_from_slice(&crc32c(&crc_input).to_le_bytes());
+        let crc = crc32c_update(crc32c(&msg[0..4]), &self.payload);
+        msg[4..8].copy_from_slice(&crc.to_le_bytes());
         let parity = rs_encode_parity(&msg, ecc.nsym());
         msg.extend(parity);
         debug_assert_eq!(msg.len(), RS_N);
@@ -71,6 +69,9 @@ pub struct BlockDecode {
 /// Decode one 255-symbol codeword. `erasures` are symbol positions the sampler
 /// flagged as unreliable; RS spends one parity symbol per erasure instead of two.
 pub fn decode_codeword(cw: &[u8], ecc: Ecc, erasures: &[usize]) -> Result<BlockDecode, BlockError> {
+    if cw.len() != RS_N {
+        return Err(BlockError::Rs);
+    }
     let mut buf = cw.to_vec();
     let nsym = ecc.nsym();
     let corrected = rs_decode(&mut buf, nsym, erasures).map_err(|e| match e {
@@ -82,14 +83,26 @@ pub fn decode_codeword(cw: &[u8], ecc: Ecc, erasures: &[usize]) -> Result<BlockD
     let flags = buf[3];
     let want = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
     let payload = buf[BLOCK_HEADER..k].to_vec();
-    let mut crc_input = Vec::with_capacity(4 + payload.len());
-    crc_input.extend_from_slice(&buf[0..4]);
-    crc_input.extend_from_slice(&payload);
-    if crc32c(&crc_input) != want {
+    if crc32c_update(crc32c(&buf[0..4]), &payload) != want {
         return Err(BlockError::Crc);
     }
-    // Erasures cost one parity symbol each, errors two.
-    let spent = (corrected * 2).max(erasures.len()) as f64;
+    // Erasures cost one parity symbol each, unknown errors outside them cost two.
+    let spent = if erasures.is_empty() {
+        (corrected * 2) as f64
+    } else {
+        let mut is_erasure = [false; RS_N];
+        let mut n_erasures = 0usize;
+        for &p in erasures {
+            if p < RS_N && !is_erasure[p] {
+                is_erasure[p] = true;
+                n_erasures += 1;
+            }
+        }
+        let non_erasure = (0..RS_N)
+            .filter(|&i| buf[i] != cw[i] && !is_erasure[i])
+            .count();
+        (n_erasures + non_erasure * 2) as f64
+    };
     Ok(BlockDecode {
         block: Block {
             index,

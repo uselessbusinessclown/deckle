@@ -160,7 +160,7 @@ pub fn draw(img: &mut Gray, x: usize, y: usize, scale: usize, text: &str) -> usi
 
 /// Break `text` into lines that fit `max_px`, splitting on spaces where possible.
 pub fn wrap(text: &str, scale: usize, max_px: usize) -> Vec<String> {
-    let per = (W + 1) * scale;
+    let per = (W + 1) * scale.max(1);
     let cols = (max_px / per).max(1);
     let mut out = Vec::new();
     for para in text.split('\n') {

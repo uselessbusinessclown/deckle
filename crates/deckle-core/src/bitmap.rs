@@ -27,13 +27,13 @@ impl Gray {
     pub fn set(&mut self, x: usize, y: usize, v: u8) {
         self.px[y * self.w + x] = v;
     }
-    /// Bilinear sample with edge clamping; out-of-range reads return paper white.
+    /// Bilinear sample with edge clamping; empty or non-finite reads return paper white.
     pub fn sample(&self, x: f64, y: f64) -> f64 {
-        if !x.is_finite() || !y.is_finite() {
+        if self.w == 0 || self.h == 0 || !x.is_finite() || !y.is_finite() {
             return 255.0;
         }
-        let x = x.clamp(0.0, self.w as f64 - 1.001);
-        let y = y.clamp(0.0, self.h as f64 - 1.001);
+        let x = x.clamp(0.0, (self.w as f64 - 1.001).max(0.0));
+        let y = y.clamp(0.0, (self.h as f64 - 1.001).max(0.0));
         let x0 = x.floor() as usize;
         let y0 = y.floor() as usize;
         let fx = x - x0 as f64;
@@ -63,38 +63,55 @@ impl Gray {
     }
 
     pub fn read_png(path: &Path) -> std::io::Result<Gray> {
-        let file = std::fs::File::open(path)?;
-        let dec = png::Decoder::new(std::io::BufReader::new(file));
-        let mut reader = dec
-            .read_info()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-        let info = reader
-            .next_frame(&mut buf)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let bytes = &buf[..info.buffer_size()];
-        let px = match (info.color_type, info.bit_depth) {
-            (png::ColorType::Grayscale, png::BitDepth::Eight) => bytes.to_vec(),
-            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
-                bytes.chunks_exact(2).map(|c| c[0]).collect()
-            }
-            (png::ColorType::Rgb, png::BitDepth::Eight) => bytes
+        let (w, h, color_type, mut buf) = decode_png_8bit(path)?;
+        let px = match color_type {
+            png::ColorType::Grayscale => buf,
+            png::ColorType::GrayscaleAlpha => buf.chunks_exact(2).map(|c| c[0]).collect(),
+            png::ColorType::Rgb => buf
                 .chunks_exact(3)
                 .map(|c| luma(c[0], c[1], c[2]))
                 .collect(),
-            (png::ColorType::Rgba, png::BitDepth::Eight) => bytes
+            png::ColorType::Rgba => buf
                 .chunks_exact(4)
                 .map(|c| luma(c[0], c[1], c[2]))
                 .collect(),
-            (ct, bd) => {
+            ct => {
+                buf.clear();
                 return Err(std::io::Error::other(format!(
-                    "unsupported PNG format {ct:?}/{bd:?}; use 8-bit greyscale or RGB"
-                )))
+                    "unsupported PNG color type {ct:?}; use greyscale or RGB"
+                )));
             }
         };
         Ok(Gray { w, h, px })
     }
+}
+
+/// Decode a PNG to 8-bit samples in one pass, expanding palette/sub-byte formats
+/// and stripping 16-bit scanner outputs to 8-bit.
+fn decode_png_8bit(path: &Path) -> std::io::Result<(usize, usize, png::ColorType, Vec<u8>)> {
+    let file = std::fs::File::open(path)?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec
+        .read_info()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(std::io::Error::other(format!(
+            "unsupported PNG bit depth {:?}; use 8-bit or 16-bit greyscale or RGB",
+            info.bit_depth
+        )));
+    }
+    buf.truncate(info.buffer_size());
+    Ok((
+        info.width as usize,
+        info.height as usize,
+        info.color_type,
+        buf,
+    ))
 }
 
 #[inline]
@@ -163,10 +180,11 @@ pub struct Rgb {
 
 impl Rgb {
     pub fn new(w: usize, h: usize, fill: [u8; 3]) -> Self {
-        let mut px = Vec::with_capacity(w * h * 3);
-        for _ in 0..w * h {
-            px.extend_from_slice(&fill);
-        }
+        let px = if fill[0] == fill[1] && fill[1] == fill[2] {
+            vec![fill[0]; w * h * 3]
+        } else {
+            fill.repeat(w * h)
+        };
         Rgb { w, h, px }
     }
     #[inline]
@@ -181,13 +199,13 @@ impl Rgb {
         self.px[i + 1] = v[1];
         self.px[i + 2] = v[2];
     }
-    /// Bilinear sample of one channel; out-of-range reads return paper white.
+    /// Bilinear sample of one channel; empty or non-finite reads return paper white.
     pub fn sample(&self, ch: usize, x: f64, y: f64) -> f64 {
-        if !x.is_finite() || !y.is_finite() {
+        if self.w == 0 || self.h == 0 || !x.is_finite() || !y.is_finite() {
             return 255.0;
         }
-        let x = x.clamp(0.0, self.w as f64 - 1.001);
-        let y = y.clamp(0.0, self.h as f64 - 1.001);
+        let x = x.clamp(0.0, (self.w as f64 - 1.001).max(0.0));
+        let y = y.clamp(0.0, (self.h as f64 - 1.001).max(0.0));
         let x0 = x.floor() as usize;
         let y0 = y.floor() as usize;
         let fx = x - x0 as f64;
@@ -311,33 +329,84 @@ impl Scan {
         Scan { structure, rgb }
     }
 
-    /// Read a page, keeping colour when the file has it.
+    /// Read a page in one pass, keeping colour when the file has it.
     pub fn read_png(path: &Path) -> std::io::Result<Scan> {
-        let file = std::fs::File::open(path)?;
-        let dec = png::Decoder::new(std::io::BufReader::new(file));
-        let mut reader = dec
-            .read_info()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-        let info = reader
-            .next_frame(&mut buf)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let bytes = &buf[..info.buffer_size()];
-        Ok(match (info.color_type, info.bit_depth) {
-            (png::ColorType::Rgb, png::BitDepth::Eight) => Scan::colour(Rgb {
-                w,
-                h,
-                px: bytes.to_vec(),
-            }),
-            (png::ColorType::Rgba, png::BitDepth::Eight) => {
+        let (w, h, color_type, buf) = decode_png_8bit(path)?;
+        Ok(match color_type {
+            png::ColorType::Rgb => Scan::colour(Rgb { w, h, px: buf }),
+            png::ColorType::Rgba => {
                 let mut px = Vec::with_capacity(w * h * 3);
-                for c in bytes.chunks_exact(4) {
+                for c in buf.chunks_exact(4) {
                     px.extend_from_slice(&c[..3]);
                 }
                 Scan::colour(Rgb { w, h, px })
             }
-            _ => Scan::grey(Gray::read_png(path)?),
+            png::ColorType::Grayscale => Scan::grey(Gray { w, h, px: buf }),
+            png::ColorType::GrayscaleAlpha => {
+                let px = buf.chunks_exact(2).map(|c| c[0]).collect();
+                Scan::grey(Gray { w, h, px })
+            }
+            ct => {
+                return Err(std::io::Error::other(format!(
+                    "unsupported PNG color type {ct:?}; use greyscale or RGB"
+                )))
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_handles_empty_and_single_pixel_images() {
+        let empty_g = Gray::new(0, 0, 0);
+        assert_eq!(empty_g.sample(0.0, 0.0), 255.0);
+        let one_g = Gray::new(1, 1, 42);
+        assert_eq!(one_g.sample(0.0, 0.0), 42.0);
+        assert_eq!(one_g.sample(5.0, -3.0), 42.0);
+        assert_eq!(one_g.sample(f64::NAN, 0.0), 255.0);
+
+        let empty_rgb = Rgb::new(0, 0, [0; 3]);
+        assert_eq!(empty_rgb.sample(0, 0.0, 0.0), 255.0);
+        let one_rgb = Rgb::new(1, 1, [10, 20, 30]);
+        assert_eq!(one_rgb.sample(1, 0.0, 0.0), 20.0);
+    }
+
+    #[test]
+    fn reads_16bit_and_grayscale_alpha_pngs() {
+        let dir = std::env::temp_dir().join(format!("deckle-png-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 16-bit greyscale PNG (common from flatbed scanners).
+        let p16 = dir.join("g16.png");
+        {
+            let file = std::fs::File::create(&p16).unwrap();
+            let mut enc = png::Encoder::new(file, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0x12, 0x34, 0xFE, 0x00]).unwrap();
+        }
+        let scan16 = Scan::read_png(&p16).unwrap();
+        assert!(scan16.rgb.is_none());
+        assert_eq!(scan16.structure.px, vec![0x12, 0xFE]);
+
+        // 8-bit greyscale + alpha PNG.
+        let pga = dir.join("ga8.png");
+        {
+            let file = std::fs::File::create(&pga).unwrap();
+            let mut enc = png::Encoder::new(file, 2, 1);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[11, 255, 222, 128]).unwrap();
+        }
+        let scanga = Scan::read_png(&pga).unwrap();
+        assert!(scanga.rgb.is_none());
+        assert_eq!(scanga.structure.px, vec![11, 222]);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -18,7 +18,7 @@
 
 use crate::bitmap::{Gray, Integral, Scan};
 use crate::block::{decode_codeword, Block, BlockDecode, BlockError, FILLER_INDEX, FLAG_FILLER};
-use crate::colour::{self};
+use crate::colour;
 use crate::descriptor::Descriptor;
 use crate::geom::{Homography, Point};
 use crate::gf256::{rs_decode, rs_encode_parity};
@@ -320,8 +320,9 @@ pub fn decode_scan(scan: &Scan) -> Result<PageDecode, DecodeError> {
 
 fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeError> {
     let img = &scan.structure;
-    let thr = otsu(img);
-    let white = white_level(img);
+    let hist = histogram(img);
+    let thr = otsu_from_hist(&hist, img.px.len());
+    let white = white_level_from_hist(&hist, img.px.len());
     let finders = find_finders(img, thr);
     if finders.len() < 3 {
         return Err(DecodeError::NoFinders(finders.len()));
@@ -362,13 +363,19 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
         desc.grid_rows as usize,
         desc.fid_cells as usize,
     );
-    if cols <= f || rows <= f || desc.sync_period as usize != SYNC_PERIOD {
-        return Err(DecodeError::BadDescriptor("implausible grid".into()));
-    }
     let ink = desc
         .ink()
         .ok_or(DecodeError::BadDescriptor("unknown ink planes".into()))?;
     let unit = f / 9;
+    if f < 9
+        || f % 9 != 0
+        || cols < 2 * f
+        || rows < 2 * f
+        || (ink != InkPlanes::K && cols < 2 * (f + REG_UNITS * unit))
+        || desc.sync_period as usize != SYNC_PERIOD
+    {
+        return Err(DecodeError::BadDescriptor("implausible grid".into()));
+    }
 
     let cell_px = span_x / (cols - f) as f64;
     let cell_uv = |cx: f64, cy: f64| {
@@ -399,7 +406,6 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
 
     // Seed from the nodes nearest each corner, where the homography is exact.
     let mut queue: std::collections::VecDeque<usize> = Default::default();
-    let mut seeded = 0usize;
     for &(gx, gy) in &[(0usize, 0usize), (nx - 1, 0), (0, ny - 1), (nx - 1, ny - 1)] {
         // Walk inward until a node exists there (the corners are reserved).
         for r in 0..6 {
@@ -429,7 +435,6 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
                         {
                             disp[i] = Some((q.x - p0.x, q.y - p0.y));
                             queue.push_back(i);
-                            seeded += 1;
                             done = true;
                         }
                     }
@@ -440,7 +445,6 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
             }
         }
     }
-    let _ = seeded;
 
     while let Some(i) = queue.pop_front() {
         let (gx, gy) = (i % nx, i / nx);
@@ -670,18 +674,23 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
         }
         0
     };
+    let mut order: Vec<usize> = Vec::new();
     for i in 0..n {
-        let mut order: Vec<usize> = (0..RS_N).collect();
-        order.sort_by(|&x, &y| conf[i][x].partial_cmp(&conf[i][y]).unwrap());
-        let mut done = None;
-        for &frac in &[0.0f64, 0.02, 0.05, 0.10, 0.20, 0.35] {
-            let take = ((RS_N as f64 * frac).round() as usize).min(nsym);
-            match decode_codeword(&cws[i], ecc, &order[..take]) {
-                Ok(d) => {
-                    done = Some(d);
-                    break;
+        // Try hard-decision decoding first so healthy blocks skip sorting confidences.
+        let mut done = decode_codeword(&cws[i], ecc, &[]).ok();
+        if done.is_none() {
+            order.clear();
+            order.extend(0..RS_N);
+            order.sort_by(|&x, &y| conf[i][x].total_cmp(&conf[i][y]));
+            for &frac in &[0.02f64, 0.05, 0.10, 0.20, 0.35] {
+                let take = ((RS_N as f64 * frac).round() as usize).min(nsym);
+                match decode_codeword(&cws[i], ecc, &order[..take]) {
+                    Ok(d) => {
+                        done = Some(d);
+                        break;
+                    }
+                    Err(BlockError::Rs) | Err(BlockError::Crc) => continue,
                 }
-                Err(BlockError::Rs) | Err(BlockError::Crc) => continue,
             }
         }
         match done {
@@ -754,8 +763,8 @@ fn read_descriptor(
 ) -> Option<Descriptor> {
     let du = 1.0 / DESC_UNITS_ACROSS;
     let dv = aspect / DESC_UNITS_ACROSS;
-    let ds_px_pre = du * span_x;
-    let top = -(DESC_BLOCK_ROWS as f64 + desc_gap_cells(finder_unit_px / ds_px_pre)) * dv;
+    let ds_px = du * span_x;
+    let top = -(DESC_BLOCK_ROWS as f64 + desc_gap_cells(finder_unit_px / ds_px)) * dv;
     let m = DESC_MARKER as f64 / 2.0;
     let nominal = [
         (m, m),
@@ -763,7 +772,6 @@ fn read_descriptor(
         (m, DESC_BLOCK_ROWS as f64 - m),
         (DESC_BLOCK_COLS as f64 - m, DESC_BLOCK_ROWS as f64 - m),
     ];
-    let ds_px = du * span_x;
     let src = nominal.map(|(x, y)| Point::new(x, y));
     let predict = |cx: f64, cy: f64| h.apply(Point::new(cx * du, top + cy * dv));
 
@@ -772,7 +780,6 @@ fn read_descriptor(
     // photograph; the plain centroid is better when the marker is clean and the
     // prediction is already close. Whichever produces a descriptor that passes
     // its CRC is the right one, so simply try both.
-    let mut hs = None;
     for strategy in 0..2 {
         let mut dst = [Point::new(0.0, 0.0); 4];
         for (i, &(cx, cy)) in nominal.iter().enumerate() {
@@ -806,9 +813,7 @@ fn read_descriptor(
         if let Some(d) = read_strip(img, integral, &m, ds_px) {
             return Some(d);
         }
-        hs = Some(m);
     }
-    let _ = hs;
     None
 }
 
@@ -851,20 +856,30 @@ pub(crate) fn locate_sync(
 ) -> Option<Point> {
     let half = cell_px * 0.9;
     let ring_r = cell_px * 1.5;
+    let diag = ring_r * std::f64::consts::FRAC_1_SQRT_2;
+    let ring_offsets = [
+        (ring_r, 0.0),
+        (diag, diag),
+        (0.0, ring_r),
+        (-diag, diag),
+        (-ring_r, 0.0),
+        (-diag, -diag),
+        (0.0, -ring_r),
+        (diag, -diag),
+    ];
     let step = (cell_px * 0.25).max(0.5);
     let score_at = |p: Point| -> Option<f64> {
-        if p.x < ring_r
-            || p.y < ring_r
-            || p.x + ring_r >= img.w as f64
-            || p.y + ring_r >= img.h as f64
+        if !(p.x >= ring_r
+            && p.y >= ring_r
+            && p.x + ring_r < img.w as f64
+            && p.y + ring_r < img.h as f64)
         {
             return None;
         }
         let (core, _) = integral.stats(p.x, p.y, half);
         let mut ring = 0.0;
-        for k in 0..8 {
-            let th = std::f64::consts::TAU * k as f64 / 8.0;
-            ring += img.sample(p.x + ring_r * th.cos(), p.y + ring_r * th.sin());
+        for &(ox, oy) in &ring_offsets {
+            ring += img.sample(p.x + ox, p.y + oy);
         }
         Some(ring / 8.0 - core)
     };
@@ -986,14 +1001,18 @@ pub(crate) fn refine_dark(img: &Gray, at: Point, radius: f64) -> Option<Point> {
     Some(Point::new(sx / sw + 0.5, sy / sw + 0.5))
 }
 
-/// Paper white, as a high percentile of the page. Robust to the ink covering
-/// most of it and to a scan that is not brightly lit.
-fn white_level(img: &Gray) -> f64 {
+fn histogram(img: &Gray) -> [u64; 256] {
     let mut hist = [0u64; 256];
     for &p in &img.px {
         hist[p as usize] += 1;
     }
-    let cut = (img.px.len() as f64 * 0.92) as u64;
+    hist
+}
+
+/// Paper white, as a high percentile of the page. Robust to the ink covering
+/// most of it and to a scan that is not brightly lit.
+fn white_level_from_hist(hist: &[u64; 256], total: usize) -> f64 {
+    let cut = (total as f64 * 0.92) as u64;
     let mut acc = 0u64;
     for (v, &n) in hist.iter().enumerate() {
         acc += n;
@@ -1004,12 +1023,8 @@ fn white_level(img: &Gray) -> f64 {
     255.0
 }
 
-fn otsu(img: &Gray) -> u8 {
-    let mut hist = [0u64; 256];
-    for &p in &img.px {
-        hist[p as usize] += 1;
-    }
-    let total: u64 = img.px.len() as u64;
+fn otsu_from_hist(hist: &[u64; 256], total: usize) -> u8 {
+    let total = total as u64;
     let sum: f64 = (0..256).map(|i| i as f64 * hist[i] as f64).sum();
     let (mut wb, mut sb, mut best, mut thr) = (0u64, 0.0f64, -1.0f64, 128u8);
     for t in 0..256 {
@@ -1033,15 +1048,24 @@ fn otsu(img: &Gray) -> u8 {
     thr
 }
 
+fn otsu(img: &Gray) -> u8 {
+    let hist = histogram(img);
+    otsu_from_hist(&hist, img.px.len())
+}
+
 /// Locate finder patterns by the 1:1:3:1:1 run-length signature, verified in
 /// both axes and clustered. Candidates are restricted to the page corners,
 /// which is what keeps random payload cells from producing false positives.
 fn find_finders(img: &Gray, thr: u8) -> Vec<(Point, f64)> {
+    if img.w == 0 || img.h == 0 {
+        return Vec::new();
+    }
     let dark = |x: usize, y: usize| img.get(x, y) <= thr;
     let mut cands: Vec<(f64, f64, f64)> = Vec::new();
+    let mut runs: Vec<(bool, usize, usize)> = Vec::new(); // colour, start, len
 
     for y in (0..img.h).step_by(2) {
-        let mut runs: Vec<(bool, usize, usize)> = Vec::new(); // colour, start, len
+        runs.clear();
         let mut cur = dark(0, y);
         let mut start = 0usize;
         for x in 1..=img.w {
@@ -1206,7 +1230,7 @@ fn orient_candidates(f: &[(Point, f64)]) -> Vec<(Point, Point, Point, f64)> {
             }
         }
     }
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.truncate(24);
     scored
         .into_iter()
@@ -1282,7 +1306,7 @@ fn ring_mean(img: &Gray, at: Point, unit: f64) -> Option<f64> {
         let t = unit * (k as f64 - 2.0);
         for (dx, dy) in [(a, t), (-a, t), (t, a), (t, -a)] {
             let (x, y) = (at.x + dx, at.y + dy);
-            if x < 0.0 || y < 0.0 || x >= img.w as f64 || y >= img.h as f64 {
+            if !(x >= 0.0 && y >= 0.0 && x < img.w as f64 && y < img.h as f64) {
                 return None;
             }
             sum += img.sample(x, y);

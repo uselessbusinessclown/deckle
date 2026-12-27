@@ -14,9 +14,9 @@ use crate::bitmap::Gray;
 use crate::descriptor::Descriptor;
 use crate::doc::deflate;
 use crate::font;
-use crate::layout::PageGeometry;
+use crate::layout::{InkPlanes, PageGeometry};
 use crate::sha256::{hex, sha256};
-use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
+use qrcodegen::{Mask, QrCode, QrCodeEcc, QrSegment, Version};
 
 /// The two reference programs, compiled into the binary so the page can never
 /// disagree with the files in the repository.
@@ -81,10 +81,22 @@ pub fn render(
     plain_sha256: &[u8; 32],
     tool_version: &str,
 ) -> Bootstrap {
+    let is_colour = desc.ink_planes != 0;
+    let ink_desc = match desc.ink() {
+        Some(InkPlanes::K) => "black only",
+        Some(InkPlanes::Cm) => "colour: cyan + magenta",
+        Some(InkPlanes::Cmy) => "colour: cyan + magenta + yellow",
+        None => "unknown ink mode",
+    };
+
     let mut programs = vec![Program {
         file: "dkl_ref.py",
         source: DKL_REF,
-        note: "Reads the pages and rebuilds the files. This is the one you need.",
+        note: if is_colour {
+            "Reads black-only archives without Deckle (refuses colour pages)."
+        } else {
+            "Reads the pages and rebuilds the files. This is the one you need."
+        },
     }];
     // The parity tool is only worth its tiles when there is parity to use.
     if desc.fec_parity_blocks > 0 {
@@ -124,7 +136,6 @@ pub fn render(
 
     macro_rules! newpage {
         () => {{
-            footer(&mut img, page_w, page_h, margin, sheet_no);
             sheets.push(std::mem::replace(&mut img, Gray::new(page_w, page_h, 255)));
             sheet_no += 1;
             y = margin;
@@ -161,13 +172,16 @@ pub fn render(
     y += mm2px(3.0);
 
     // ---- what this is
-    for line in font::wrap(
+    let intro = if is_colour {
+        "These sheets are a colour backup of computer files, printed as a grid of tiny \
+         coloured squares. Colour archives require the deckle program to decode; the \
+         printed Python reference decoder reads black-only archives only."
+    } else {
         "These sheets are a backup of computer files, printed as a grid of tiny black \
          squares. This page explains how to turn them back into files. You do not need \
-         the program that made them.",
-        body,
-        text_w,
-    ) {
+         the program that made them."
+    };
+    for line in font::wrap(intro, body, text_w) {
         font::draw(&mut img, margin, y, body, &line);
         y += font::line_height(body);
     }
@@ -182,7 +196,7 @@ pub fn render(
         format!("                 {}", &sha[32..]),
         format!("Data sheets      {data_sheets}"),
         format!(
-            "Format           version 0x{:04X}, symbology {} (native raster, black only)",
+            "Format           version 0x{:04X}, symbology {} (native raster, {ink_desc})",
             desc.format_version, desc.symbology_id
         ),
         format!("Written by       deckle {tool_version}"),
@@ -203,18 +217,30 @@ pub fn render(
         "HOW TO READ THIS ARCHIVE",
     );
     let steps = [
-        "Scan every sheet at 600 dpi or better, in 8-bit greyscale, as PNG or TIFF. \
-         Turn OFF sharpening, descreening, auto-contrast and JPEG compression: they \
-         destroy the small squares. Keep each sheet as its own file.",
+        if is_colour {
+            "Scan every sheet at 600 dpi or better, in 24-bit RGB colour, as PNG or TIFF. \
+             Turn OFF colour correction, auto-tone, sharpening, descreening and JPEG \
+             compression: they destroy the small squares. Keep each sheet as its own file."
+        } else {
+            "Scan every sheet at 600 dpi or better, in 8-bit greyscale, as PNG or TIFF. \
+             Turn OFF sharpening, descreening, auto-contrast and JPEG compression: they \
+             destroy the small squares. Keep each sheet as its own file."
+        },
         "Using any QR reader, read the QR squares below in order, left to right and \
          top to bottom. Each one gives a block of text. Paste them one after another, \
-         in order, into a single file named tiles.txt, with no spaces or line breaks \
+         in order, into a single file named tiles.txt. Line breaks between blocks are \
+         fine, but keep spaces inside each block intact and do not add extra spaces \
          between blocks.",
         "Save the short program printed under RECOVERING THE PROGRAMS as unpack.py, \
          then run: python3 unpack.py tiles.txt dkl_ref.py",
         "Check you got it right: the SHA-256 of dkl_ref.py must equal the value \
          printed beside its QR squares. On most systems: shasum -a 256 dkl_ref.py",
-        "Run: python3 dkl_ref.py scan-*.png -o recovered",
+        if is_colour {
+            "Run: deckle decode scan-*.png --out recovered (colour archives require deckle; \
+             dkl_ref.py refuses colour pages by design)."
+        } else {
+            "Run: python3 dkl_ref.py scan-*.png -o recovered"
+        },
         "The files appear in the folder named recovered, and the program prints \
          'document hash verified'. If it does, you are finished.",
         if programs.len() > 1 {
@@ -306,11 +332,8 @@ pub fn render(
         let blob = deflate(prog.source.as_bytes());
         let text = base45::encode(&blob);
         let (codes, chunks) = split_into_tiles(&text, qr_version);
-        prog_meta.push((
-            prog.file,
-            hex(&sha256(prog.source.as_bytes())),
-            text.clone(),
-        ));
+        let d = hex(&sha256(prog.source.as_bytes()));
+        prog_meta.push((prog.file, d.clone(), text));
         let tile_px = (qr_size(qr_version) + 2 * QR_QUIET) as usize * module;
         let cols = (text_w / tile_px).max(1);
 
@@ -323,11 +346,10 @@ pub fn render(
             head,
             &format!("PROGRAM: {}", prog.file),
         );
-        let d = hex(&sha256(prog.source.as_bytes()));
         for line in [
             prog.note.to_string(),
             format!("SHA-256 of {}  {}", prog.file, &d[..32]),
-            format!("{:width$}{}", "", &d[32..], width = 12 + prog.file.len()),
+            format!("{:width$}{}", "", &d[32..], width = 13 + prog.file.len()),
             format!(
                 "{} QR squares, {} bytes of source. Read in order, left to right.",
                 codes.len(),
@@ -368,7 +390,6 @@ pub fn render(
         y += tile_px + font::line_height(body) + mm2px(5.0);
     }
 
-    footer(&mut img, page_w, page_h, margin, sheet_no);
     sheets.push(img);
     let total = sheets.len();
     for (i, s) in sheets.iter_mut().enumerate() {
@@ -400,10 +421,12 @@ fn choose_symbol(text_w_px: usize, dpi: f64) -> (u8, usize) {
     (10, floor)
 }
 
-const UNPACK_PY: &str = "\
+/// Printed verbatim on the bootstrap page. Note that ASCII space (' ') is value
+/// 36 of the RFC 9285 Base45 alphabet, so only CR/LF line breaks may be stripped.
+pub const UNPACK_PY: &str = "\
 import sys, zlib
 A = \"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:\"
-t = \"\".join(open(sys.argv[1]).read().split())
+t = open(sys.argv[1]).read().replace(\"\\r\", \"\").replace(\"\\n\", \"\")
 v = [A.index(c) for c in t]
 b = bytearray()
 for i in range(0, len(v) - 2, 3):
@@ -425,13 +448,13 @@ fn split_into_tiles(text: &str, version: u8) -> (Vec<QrCode>, Vec<String>) {
         let (mut lo, mut hi) = (1usize, chars.len() - i);
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            if encode_fixed(&chars[i..i + mid], version).is_some() {
+            if encode_fixed(&chars[i..i + mid], version, Some(Mask::new(0))).is_some() {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        let code = encode_fixed(&chars[i..i + lo], version)
+        let code = encode_fixed(&chars[i..i + lo], version, None)
             .expect("a single character always fits the largest QR symbol");
         out.push(code);
         chunks.push(chars[i..i + lo].iter().collect());
@@ -440,7 +463,7 @@ fn split_into_tiles(text: &str, version: u8) -> (Vec<QrCode>, Vec<String>) {
     (out, chunks)
 }
 
-fn encode_fixed(chars: &[char], version: u8) -> Option<QrCode> {
+fn encode_fixed(chars: &[char], version: u8, mask: Option<Mask>) -> Option<QrCode> {
     let s: String = chars.iter().collect();
     let segs = QrSegment::make_segments(&s);
     QrCode::encode_segments_advanced(
@@ -448,7 +471,7 @@ fn encode_fixed(chars: &[char], version: u8) -> Option<QrCode> {
         QrCodeEcc::Medium,
         Version::new(version),
         Version::new(version),
-        None,
+        mask,
         false,
     )
     .ok()
@@ -486,10 +509,6 @@ fn rule(img: &mut Gray, x: usize, y: usize, w: usize) {
             img.set(px, py, 0);
         }
     }
-}
-
-fn footer(img: &mut Gray, w: usize, h: usize, margin: usize, _n: usize) {
-    let _ = (w, h, margin, img);
 }
 
 fn footer_total(

@@ -65,7 +65,7 @@ Every knob has a safe default, and changing nothing gives a safe result.
 --paper A4 | Letter | Legal | A3 | WxH    --cell 254        cell size in µm
 --margin 12.7                             --dpi 600         render resolution
 --ecc L | M | Q | H                       --parity 0.20     cross-block parity
---ink k | cmy                             --no-bootstrap    omit the documentation
+--ink k | cm | cmy                        --no-bootstrap    omit the documentation
 --format png | pdf | both                 --landscape
 ```
 
@@ -164,26 +164,14 @@ an independent QR decoder.
 - **[docs/PROTOTYPE.md](docs/PROTOTYPE.md)** — what the code does, how it deviates from
   the plan, six findings that amend the plan, and what it measurably survives.
 
-## What it survives today
-
-A4 at 254 µm, ECC Q, 20% parity. Each figure is the largest value at which the archive
-still round-trips byte-identically.
-
-| | |
-|---|---|
-| Gaussian blur | 0.45 cell widths |
-| Additive noise | 40 grey levels |
-| Dot gain / erosion | 0.3 / 0.4 cell widths |
-| Illumination gradient | 60% corner to corner |
-| Fold lines | 32 |
-| Stain | 40% of page width |
-| Missing full-width strip | 10% of page height |
-| Rotation, mirroring | any angle, either handedness |
-| A whole sheet destroyed | yes, at sufficient parity |
-
-60,939 usable bytes per A4 sheet at 254 µm; 139,629 at 169 µm.
-
 ## Layout
+
+```
+crates/deckle-core/   layout engine, encoder, decoder, FEC, bootstrap page, harness
+crates/deckle-cli/    the deckle binary
+reference/            dkl_ref.py and dkl_fec.py - printed on every bootstrap page
+docs/                 plan and prototype notes
+```
 
 ## Roadmap
 
@@ -211,10 +199,3 @@ number are in `docs/`, and `cargo test` runs the whole software loop in under te
 MIT — see [LICENSE](LICENSE). The reference programs printed on every bootstrap page
 carry the same licence in their own headers, so whoever recovers them decades from now
 can see they are free to use.
-
-```
-crates/deckle-core/   layout engine, encoder, decoder, FEC, bootstrap page, harness
-crates/deckle-cli/    the deckle binary
-reference/            dkl_ref.py and dkl_fec.py - printed on every bootstrap page
-docs/                 plan and prototype notes
-```

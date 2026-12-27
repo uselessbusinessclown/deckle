@@ -52,8 +52,7 @@ pub fn build_cells(
 
     let planes = geo.ink.count();
     crate::raster::draw_structure(&mut cells, geo, INK_K);
-    for (i, &(sx, sy)) in geo.reg_strips().iter().enumerate() {
-        let _ = i;
+    for &(sx, sy) in &geo.reg_strips() {
         for p in 0..planes {
             // A solid two-unit square inside a three-unit slot, so the mark keeps
             // a white border and its centroid is unambiguous.
@@ -208,6 +207,7 @@ pub struct WhiteMap {
 
 impl WhiteMap {
     pub fn new(img: &Rgb, tile: usize) -> WhiteMap {
+        let tile = tile.max(1);
         let tw = img.w.div_ceil(tile);
         let th = img.h.div_ceil(tile);
         let mut v = vec![[1.0f32; 3]; tw * th];
@@ -253,6 +253,9 @@ impl WhiteMap {
     }
 
     fn lookup(&self, src: &[[f32; 3]], x: f64, y: f64, ch: usize) -> f64 {
+        if self.tw == 0 || self.th == 0 || !x.is_finite() || !y.is_finite() {
+            return 255.0;
+        }
         let gx = (x / self.tile as f64 - 0.5).clamp(0.0, self.tw as f64 - 1.0);
         let gy = (y / self.tile as f64 - 0.5).clamp(0.0, self.th as f64 - 1.0);
         let (x0, y0) = (gx.floor() as usize, gy.floor() as usize);

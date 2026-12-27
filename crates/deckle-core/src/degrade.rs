@@ -68,9 +68,14 @@ impl Degradation {
             let (k, v) = part.split_once('=').unwrap_or((part.trim(), "1"));
             let k = k.trim();
             let num = || -> Result<f64, String> {
-                v.trim()
+                let n = v
+                    .trim()
                     .parse::<f64>()
-                    .map_err(|_| format!("{k}: '{v}' is not a number"))
+                    .map_err(|_| format!("{k}: '{v}' is not a number"))?;
+                if !n.is_finite() {
+                    return Err(format!("{k}: '{v}' must be finite"));
+                }
+                Ok(n)
             };
             match k {
                 "blur" => d.blur_cells = num()?,
@@ -80,23 +85,32 @@ impl Degradation {
                 "perspective" => d.perspective = num()?,
                 "dotgain" => d.dot_gain_cells = num()?,
                 "illum" => d.illumination = num()?,
-                "blobs" => d.blobs = num()? as usize,
-                "folds" => d.folds = (num()? as usize, 2.0),
+                "blobs" => d.blobs = num()?.max(0.0) as usize,
+                "folds" => d.folds = (num()?.max(0.0) as usize, 2.0),
                 "stain" => d.stain = num()?,
                 "missing" => d.missing_strip = num()?,
                 "invert" => d.invert = true,
                 "mirror" => d.mirror = true,
                 "quarters" => d.rotate_quarters = (num()? as i64).rem_euclid(4) as u8,
-                "seed" => d.seed = num()? as u64,
-                "reg" => d.reg_offset_cells = [num()?, -num()? * 0.6, num()? * 0.35],
+                "seed" => d.seed = num()?.max(0.0) as u64,
+                "reg" => {
+                    let n = num()?;
+                    d.reg_offset_cells = [n, -n * 0.6, n * 0.35];
+                }
                 "regc" => d.reg_offset_cells[0] = num()?,
                 "regm" => d.reg_offset_cells[1] = num()?,
                 "regy" => d.reg_offset_cells[2] = num()?,
-                "fade" => d.plane_fade = [num()?, num()?, num()?],
+                "fade" => {
+                    let n = num()?;
+                    d.plane_fade = [n, n, n];
+                }
                 "fadec" => d.plane_fade[0] = num()?,
                 "fadem" => d.plane_fade[1] = num()?,
                 "fadey" => d.plane_fade[2] = num()?,
-                "cast" => d.colour_cast = [num()?, num()? * 0.5, -num()?],
+                "cast" => {
+                    let n = num()?;
+                    d.colour_cast = [n, n * 0.5, -n];
+                }
                 "bluenoise" => d.blue_noise = num()?,
                 "crosstalk" => d.crosstalk = num()?,
                 "greyscale" | "grayscale" => d.greyscale = true,
@@ -146,18 +160,34 @@ pub fn apply(src: &Gray, d: &Degradation, cell_px: f64) -> Gray {
             let wpx = d.folds.1 * cell_px;
             let at =
                 (0.15 + 0.7 * rng.next_f64()) * if vertical { img.w as f64 } else { img.h as f64 };
-            for y in 0..img.h {
-                for x in 0..img.w {
-                    let dist = if vertical {
-                        (x as f64 - at).abs()
-                    } else {
-                        (y as f64 - at).abs()
-                    };
+            if wpx <= 0.0 {
+                continue;
+            }
+            if vertical {
+                let x0 = (at - wpx).floor().max(0.0) as usize;
+                let x1 = ((at + wpx).ceil().max(0.0) as usize).min(img.w);
+                for y in 0..img.h {
+                    for x in x0..x1 {
+                        let dist = (x as f64 - at).abs();
+                        if dist < wpx {
+                            // A crease crushes contrast rather than erasing it.
+                            let v = img.get(x, y) as f64;
+                            let k = 1.0 - dist / wpx;
+                            img.set(x, y, (v * (1.0 - k) + 128.0 * k) as u8);
+                        }
+                    }
+                }
+            } else {
+                let y0 = (at - wpx).floor().max(0.0) as usize;
+                let y1 = ((at + wpx).ceil().max(0.0) as usize).min(img.h);
+                for y in y0..y1 {
+                    let dist = (y as f64 - at).abs();
                     if dist < wpx {
-                        // A crease crushes contrast rather than erasing it.
-                        let v = img.get(x, y) as f64;
                         let k = 1.0 - dist / wpx;
-                        img.set(x, y, (v * (1.0 - k) + 128.0 * k) as u8);
+                        for x in 0..img.w {
+                            let v = img.get(x, y) as f64;
+                            img.set(x, y, (v * (1.0 - k) + 128.0 * k) as u8);
+                        }
                     }
                 }
             }
@@ -170,7 +200,7 @@ pub fn apply(src: &Gray, d: &Degradation, cell_px: f64) -> Gray {
         disc(&mut img, cx, cy, r, 90, 0.75);
     }
     if d.missing_strip > 0.0 {
-        let hpx = (d.missing_strip * img.h as f64) as usize;
+        let hpx = (d.missing_strip.clamp(0.0, 1.0) * img.h as f64) as usize;
         let y0 = ((img.h - hpx.min(img.h)) as f64 * rng.next_f64()) as usize;
         for y in y0..(y0 + hpx).min(img.h) {
             for x in 0..img.w {
@@ -234,7 +264,7 @@ fn disc(img: &mut Gray, cx: f64, cy: f64, r: f64, value: u8, alpha: f64) {
 /// Separable box blur applied three times, which approximates a Gaussian well
 /// enough for this purpose and is linear in the radius.
 fn blur(img: &Gray, sigma: f64) -> Gray {
-    if sigma <= 0.05 {
+    if sigma <= 0.05 || img.w == 0 || img.h == 0 {
         return img.clone();
     }
     // Three box passes of radius r approximate a Gaussian of
@@ -250,35 +280,43 @@ fn blur(img: &Gray, sigma: f64) -> Gray {
 }
 
 fn box_blur(img: &Gray, r: usize) -> Gray {
-    let n = (2 * r + 1) as f64;
+    if img.w == 0 || img.h == 0 {
+        return img.clone();
+    }
+    let n = (2 * r + 1) as u32;
+    let max_x = img.w as isize - 1;
+    let max_y = img.h as isize - 1;
     let mut tmp = Gray::new(img.w, img.h, 255);
     for y in 0..img.h {
-        let mut sum: f64 = (0..=2 * r)
+        let row_off = y * img.w;
+        let row = &img.px[row_off..row_off + img.w];
+        let mut sum: u32 = (0..=2 * r)
             .map(|k| {
-                let x = (k as isize - r as isize).clamp(0, img.w as isize - 1) as usize;
-                img.get(x, y) as f64
+                let x = (k as isize - r as isize).clamp(0, max_x) as usize;
+                row[x] as u32
             })
             .sum();
+        let dst = &mut tmp.px[row_off..row_off + img.w];
         for x in 0..img.w {
-            tmp.set(x, y, (sum / n) as u8);
-            let out = (x as isize - r as isize).clamp(0, img.w as isize - 1) as usize;
-            let inn = ((x + r + 1) as isize).clamp(0, img.w as isize - 1) as usize;
-            sum += img.get(inn, y) as f64 - img.get(out, y) as f64;
+            dst[x] = (sum / n) as u8;
+            let out = (x as isize - r as isize).clamp(0, max_x) as usize;
+            let inn = ((x + r + 1) as isize).clamp(0, max_x) as usize;
+            sum = sum + row[inn] as u32 - row[out] as u32;
         }
     }
     let mut out = Gray::new(img.w, img.h, 255);
     for x in 0..img.w {
-        let mut sum: f64 = (0..=2 * r)
+        let mut sum: u32 = (0..=2 * r)
             .map(|k| {
-                let y = (k as isize - r as isize).clamp(0, img.h as isize - 1) as usize;
-                tmp.get(x, y) as f64
+                let y = (k as isize - r as isize).clamp(0, max_y) as usize;
+                tmp.get(x, y) as u32
             })
             .sum();
         for y in 0..img.h {
             out.set(x, y, (sum / n) as u8);
-            let o = (y as isize - r as isize).clamp(0, img.h as isize - 1) as usize;
-            let i = ((y + r + 1) as isize).clamp(0, img.h as isize - 1) as usize;
-            sum += tmp.get(x, i) as f64 - tmp.get(x, o) as f64;
+            let o = (y as isize - r as isize).clamp(0, max_y) as usize;
+            let i = ((y + r + 1) as isize).clamp(0, max_y) as usize;
+            sum = sum + tmp.get(x, i) as u32 - tmp.get(x, o) as u32;
         }
     }
     out
@@ -287,24 +325,31 @@ fn box_blur(img: &Gray, r: usize) -> Gray {
 /// Ink dilation (positive) or erosion (negative) by a disc of the given radius.
 fn morph(img: &Gray, radius: f64) -> Gray {
     let r = radius.abs().round() as isize;
-    if r < 1 {
+    if r < 1 || img.w == 0 || img.h == 0 {
         return img.clone();
     }
+    let mut offsets = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r {
+                offsets.push((dx, dy));
+            }
+        }
+    }
     let dilate = radius > 0.0;
+    let max_x = img.w as isize - 1;
+    let max_y = img.h as isize - 1;
     let mut out = Gray::new(img.w, img.h, 255);
     for y in 0..img.h {
+        let yi = y as isize;
         for x in 0..img.w {
+            let xi = x as isize;
             let mut v = if dilate { 255u8 } else { 0u8 };
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    if dx * dx + dy * dy > r * r {
-                        continue;
-                    }
-                    let nx = (x as isize + dx).clamp(0, img.w as isize - 1) as usize;
-                    let ny = (y as isize + dy).clamp(0, img.h as isize - 1) as usize;
-                    let s = img.get(nx, ny);
-                    v = if dilate { v.min(s) } else { v.max(s) };
-                }
+            for &(dx, dy) in &offsets {
+                let nx = (xi + dx).clamp(0, max_x) as usize;
+                let ny = (yi + dy).clamp(0, max_y) as usize;
+                let s = img.get(nx, ny);
+                v = if dilate { v.min(s) } else { v.max(s) };
             }
             out.set(x, y, v);
         }

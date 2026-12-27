@@ -55,25 +55,31 @@ pub fn parse_plain_stream(s: &[u8]) -> Option<Vec<FileEntry>> {
     if s.len() < 32 || &s[0..4] != DOC_MAGIC {
         return None;
     }
-    let mut o = 30;
-    let n = u16::from_le_bytes(s[o..o + 2].try_into().ok()?) as usize;
+    let mut o = 30usize;
+    let n = u16::from_le_bytes(s.get(o..o + 2)?.try_into().ok()?) as usize;
     o += 2;
-    let mut meta = Vec::new();
+    let mut meta = Vec::with_capacity(n.min(1024));
     for _ in 0..n {
-        let nl = u16::from_le_bytes(s.get(o..o + 2)?.try_into().ok()?) as usize;
-        o += 2;
-        let name = String::from_utf8(s.get(o..o + nl)?.to_vec()).ok()?;
-        o += nl;
-        let size = u64::from_le_bytes(s.get(o..o + 8)?.try_into().ok()?) as usize;
-        o += 8;
-        let hash: [u8; 32] = s.get(o..o + 32)?.try_into().ok()?;
-        o += 32;
+        let next = o.checked_add(2)?;
+        let nl = u16::from_le_bytes(s.get(o..next)?.try_into().ok()?) as usize;
+        o = next;
+        let next = o.checked_add(nl)?;
+        let name = String::from_utf8(s.get(o..next)?.to_vec()).ok()?;
+        o = next;
+        let next = o.checked_add(8)?;
+        let size_u64 = u64::from_le_bytes(s.get(o..next)?.try_into().ok()?);
+        let size = usize::try_from(size_u64).ok()?;
+        o = next;
+        let next = o.checked_add(32)?;
+        let hash: [u8; 32] = s.get(o..next)?.try_into().ok()?;
+        o = next;
         meta.push((name, size, hash));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(meta.len());
     for (name, size, hash) in meta {
-        let data = s.get(o..o + size)?.to_vec();
-        o += size;
+        let next = o.checked_add(size)?;
+        let data = s.get(o..next)?.to_vec();
+        o = next;
         if sha256(&data) != hash {
             return None;
         }
@@ -124,6 +130,11 @@ pub struct DocPlan {
 /// Plan the sheet layout for a payload of known length. This is the only place
 /// sheet counts are computed.
 pub fn plan(cfg: &Config, payload_len: usize) -> Result<DocPlan, LayoutError> {
+    if !cfg.parity_ratio.is_finite() || cfg.parity_ratio < 0.0 {
+        return Err(LayoutError::InvalidConfig(
+            "parity ratio must be a non-negative finite number".into(),
+        ));
+    }
     let geo = PageGeometry::plan(cfg)?;
     let per_block = geo.ecc.payload();
     let blocks_per_page = geo.codewords;
@@ -135,8 +146,14 @@ pub fn plan(cfg: &Config, payload_len: usize) -> Result<DocPlan, LayoutError> {
         (data_blocks.max(1), 0, 1, 0)
     } else {
         // GF(256) caps a group at 255 blocks including parity, so split and stripe.
-        let max_data = ((fec::MAX_GROUP as f64) / (1.0 + ratio)).floor() as usize;
-        let max_data = max_data.clamp(1, fec::MAX_GROUP - 1);
+        let mut max_data = ((fec::MAX_GROUP as f64) / (1.0 + ratio)).floor() as usize;
+        max_data = max_data.clamp(1, fec::MAX_GROUP - 1);
+        // Guard floating-point rounding (e.g. ratio = 0.275 -> 200 + ceil(55.0+eps) = 256).
+        while max_data > 1
+            && max_data + ((max_data as f64 * ratio).ceil() as usize).max(1) > fec::MAX_GROUP
+        {
+            max_data -= 1;
+        }
         let mut groups = data_blocks.div_ceil(max_data);
         // Blocks stripe across the parity groups with period `groups`, and across
         // the ink planes with period `planes`. If those share a factor the two
@@ -147,9 +164,22 @@ pub fn plan(cfg: &Config, payload_len: usize) -> Result<DocPlan, LayoutError> {
         while gcd(groups, planes) != 1 {
             groups += 1;
         }
-        let gd = data_blocks.div_ceil(groups);
-        let gp = ((gd as f64 * ratio).ceil() as usize).max(1);
-        (gd, gp, groups, gp * groups)
+        let mut gd = data_blocks.div_ceil(groups);
+        // Keep `groups == data_blocks.div_ceil(gd)` so every group is non-empty and
+        // `encode`, `reassemble` and `dkl_fec.py` derive the exact same group count,
+        // while keeping `groups` coprime to `planes` and `gd + gp <= MAX_GROUP`.
+        loop {
+            groups = data_blocks.div_ceil(gd);
+            let gp = ((gd as f64 * ratio).ceil() as usize).max(1);
+            if gd + gp <= fec::MAX_GROUP && (gcd(groups, planes) == 1 || gd == 1) {
+                break (gd, gp, groups, gp * groups);
+            }
+            if gd == 1 {
+                let gp = gp.min(fec::MAX_GROUP - 1);
+                break (1, gp, groups, gp * groups);
+            }
+            gd -= 1;
+        }
     };
 
     let total_blocks = data_blocks + parity_blocks;
@@ -226,11 +256,7 @@ impl Estimate {
     }
 }
 
-/// Measure compression on the real input and plan the layout around it.
-pub fn estimate(cfg: &Config, files: &[FileEntry]) -> Result<Estimate, LayoutError> {
-    let (plainf, _) = build_plain_stream(files);
-    let (payload, comp) = compress_stream(&plainf);
-    let p = plan(cfg, payload.len())?;
+fn build_estimate(input_bytes: usize, compression: u8, p: DocPlan) -> Estimate {
     let total_cells = p.geo.cols * p.geo.rows;
     let mut warnings = Vec::new();
     if p.pages > 200 {
@@ -240,23 +266,32 @@ pub fn estimate(cfg: &Config, files: &[FileEntry]) -> Result<Estimate, LayoutErr
             p.pages
         ));
     }
-    if cfg.parity_ratio > 0.0 && p.pages < 2 {
+    if p.parity_blocks > 0 && p.pages < 2 {
         warnings.push(
             "the archive fits on one sheet, so cross-block parity protects against damage \
              but not against losing the sheet"
                 .into(),
         );
     }
-    Ok(Estimate {
-        input_bytes: files.iter().map(|f| f.data.len()).sum(),
-        compressed_bytes: payload.len(),
-        compression: comp,
+    Estimate {
+        input_bytes,
+        compressed_bytes: p.payload_len,
+        compression,
         usable_bytes_per_sheet: p.geo.payload_bytes_per_page(),
         cells_per_sheet: total_cells,
         structural_overhead: 1.0 - p.geo.usable_cells as f64 / total_cells as f64,
         plan: p,
         warnings,
-    })
+    }
+}
+
+/// Measure compression on the real input and plan the layout around it.
+pub fn estimate(cfg: &Config, files: &[FileEntry]) -> Result<Estimate, LayoutError> {
+    let (plainf, _) = build_plain_stream(files);
+    let (payload, comp) = compress_stream(&plainf);
+    let p = plan(cfg, payload.len())?;
+    let input_bytes = files.iter().map(|f| f.data.len()).sum();
+    Ok(build_estimate(input_bytes, comp, p))
 }
 
 /// Compress unless it does not pay, which is what stops the estimator promising
@@ -312,11 +347,65 @@ pub struct Encoded {
     pub plain_sha256: [u8; 32],
 }
 
+impl Encoded {
+    /// Build an `Estimate` directly from this encoded document without re-hashing
+    /// or re-compressing the input files.
+    pub fn estimate(&self, input_bytes: usize) -> Estimate {
+        let comp = self
+            .pages
+            .first()
+            .map(|p| p.descriptor.compression)
+            .unwrap_or(COMPRESSION_NONE);
+        build_estimate(input_bytes, comp, self.plan.clone())
+    }
+}
+
 pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError> {
+    if files.len() > u16::MAX as usize {
+        return Err(LayoutError::InvalidConfig(format!(
+            "too many input files ({}); maximum is {}",
+            files.len(),
+            u16::MAX
+        )));
+    }
+    for f in files {
+        if f.name.len() > u16::MAX as usize {
+            return Err(LayoutError::InvalidConfig(format!(
+                "filename '{}' exceeds 65535 bytes",
+                f.name
+            )));
+        }
+    }
     let (plainf, uuid) = build_plain_stream(files);
     let plain_hash = sha256(&plainf);
     let (payload, comp) = compress_stream(&plainf);
+    if payload.len() > u32::MAX as usize {
+        return Err(LayoutError::InvalidConfig(
+            "compressed payload exceeds 4 GiB descriptor limit".into(),
+        ));
+    }
     let p = plan(cfg, payload.len())?;
+    if p.pages > u16::MAX as usize {
+        return Err(LayoutError::InvalidConfig(format!(
+            "archive requires {} pages; descriptor supports at most {}",
+            p.pages,
+            u16::MAX
+        )));
+    }
+    if p.total_blocks >= crate::block::FILLER_INDEX as usize {
+        return Err(LayoutError::InvalidConfig(format!(
+            "archive requires {} blocks; 24-bit block index supports at most {}",
+            p.total_blocks,
+            crate::block::FILLER_INDEX - 1
+        )));
+    }
+    if p.blocks_per_sheet > u16::MAX as usize {
+        return Err(LayoutError::InvalidConfig(format!(
+            "sheet holds {} blocks; descriptor supports at most {}",
+            p.blocks_per_sheet,
+            u16::MAX
+        )));
+    }
     let ecc = p.geo.ecc;
     let per = p.payload_per_block;
 
@@ -526,12 +615,19 @@ pub fn reassemble(pages: Vec<crate::raster::PageDecode>) -> Result<Recovery, Str
         }
         r.pages_read += 1;
         for b in &pd.blocks {
+            if b.block.is_filler() {
+                continue;
+            }
             margins.push(b.margin);
-            let e = best
-                .entry(b.block.index)
-                .or_insert((b.block.payload.clone(), 1.1));
-            if b.margin < e.1 {
-                *e = (b.block.payload.clone(), b.margin);
+            match best.entry(b.block.index) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((b.block.payload.clone(), b.margin));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    if b.margin < o.get().1 {
+                        o.insert((b.block.payload.clone(), b.margin));
+                    }
+                }
             }
         }
     }
@@ -545,13 +641,16 @@ pub fn reassemble(pages: Vec<crate::raster::PageDecode>) -> Result<Recovery, Str
     let nd = desc.total_data_blocks as usize;
     let gd = desc.fec_data_blocks.max(1) as usize;
     let gp = desc.fec_parity_blocks as usize;
-    let groups = if gd == 0 { 1 } else { nd.div_ceil(gd) };
+    let groups = nd.div_ceil(gd);
     let mut data: Vec<Option<Vec<u8>>> = (0..nd)
         .map(|i| best.get(&(i as u32)).map(|(p, _)| p.clone()))
         .collect();
     r.blocks_recovered = data.iter().filter(|d| d.is_some()).count();
 
     if gp > 0 {
+        if desc.fec_scheme != FEC_RS8_CAUCHY {
+            return Err(format!("unknown FEC scheme {}", desc.fec_scheme));
+        }
         for g in 0..groups {
             let s = g * gd;
             let e = ((g + 1) * gd).min(nd);
@@ -594,7 +693,21 @@ pub fn reassemble(pages: Vec<crate::raster::PageDecode>) -> Result<Recovery, Str
     for d in data {
         payload.extend_from_slice(&d.unwrap());
     }
+    if desc.payload_len as usize > payload.len() {
+        return Err(format!(
+            "descriptor payload length {} exceeds recovered block data ({} bytes)",
+            desc.payload_len,
+            payload.len()
+        ));
+    }
     payload.truncate(desc.payload_len as usize);
+
+    if desc.encryption != 0 {
+        return Err(format!(
+            "archive is encrypted (scheme {}), which this version of deckle does not decrypt",
+            desc.encryption
+        ));
+    }
 
     let plainf = match desc.compression {
         COMPRESSION_DEFLATE => inflate(&payload).ok_or("decompression failed")?,
@@ -606,4 +719,57 @@ pub fn reassemble(pages: Vec<crate::raster::PageDecode>) -> Result<Recovery, Str
     r.files = parse_plain_stream(&plainf).ok_or("manifest did not parse or a file hash failed")?;
     r.descriptor = Some(desc);
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_respects_gf256_group_and_non_empty_invariants() {
+        for ink in [InkPlanes::K, InkPlanes::Cm, InkPlanes::Cmy] {
+            for ratio in [0.0, 0.2, 0.275, 0.5, 1.0, 2.0] {
+                let cfg = Config {
+                    ink_planes: ink,
+                    parity_ratio: ratio,
+                    ..Config::default()
+                };
+                let per = cfg.ecc.payload();
+                for data_blocks in [1usize, 199, 200, 201, 7056, 15876, 28900, 29069] {
+                    let p = plan(&cfg, data_blocks * per).unwrap();
+                    assert_eq!(p.data_blocks, data_blocks);
+                    assert_eq!(p.groups, data_blocks.div_ceil(p.group_data));
+                    assert!(
+                        (p.groups - 1) * p.group_data < data_blocks,
+                        "empty trailing group for ink={ink:?} ratio={ratio} nd={data_blocks}"
+                    );
+                    if p.group_parity > 0 {
+                        assert!(
+                            p.group_data + p.group_parity <= fec::MAX_GROUP,
+                            "GF(256) group overflow ({}+{}) for ratio={ratio}",
+                            p.group_data,
+                            p.group_parity
+                        );
+                        if p.group_data > 1 {
+                            assert_eq!(gcd(p.groups, ink.count()), 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_plain_stream_rejects_overflow_and_truncation() {
+        let mut s = Vec::new();
+        s.extend_from_slice(DOC_MAGIC);
+        s.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        s.extend_from_slice(&[0u8; 24]); // uuid + timestamp
+        s.extend_from_slice(&1u16.to_le_bytes()); // 1 file
+        s.extend_from_slice(&1u16.to_le_bytes()); // name len 1
+        s.push(b'a');
+        s.extend_from_slice(&u64::MAX.to_le_bytes()); // overflowing size
+        s.extend_from_slice(&[0u8; 32]); // sha256
+        assert!(parse_plain_stream(&s).is_none());
+    }
 }
