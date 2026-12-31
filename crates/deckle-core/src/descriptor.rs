@@ -73,6 +73,8 @@ pub const COMPRESSION_DEFLATE: u8 = 1;
 /// ID 2 is reserved for zstd (PLAN.md section 12.1).
 /// ID 3 is legacy `.lzma` (FORMAT_ALONE), decoded by Python 3's standard library `lzma` module.
 pub const COMPRESSION_LZMA: u8 = 3;
+pub const ENCRYPTION_NONE: u8 = 0;
+pub const ENCRYPTION_AGE_SCRYPT: u8 = 1;
 pub const FEC_NONE: u8 = 0;
 pub const FEC_RS8_CAUCHY: u8 = 1;
 pub const PROVENANCE_BLIND: u8 = 0;

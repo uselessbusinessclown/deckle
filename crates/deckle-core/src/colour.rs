@@ -248,6 +248,27 @@ pub fn render_masked(geo: &PageGeometry, cells: &[u8], strip: &[bool]) -> (Rgb, 
     (img, kmask)
 }
 
+/// Paint the human-readable micro-footer onto a colour page in pure K black ink
+/// (and mark `kmask` so PDF `/Indexed /DeviceCMYK` emits it on the K channel).
+pub fn draw_page_footer(
+    img: &mut Rgb,
+    kmask: &mut Gray,
+    geo: &PageGeometry,
+    desc: &crate::descriptor::Descriptor,
+    title: Option<&str>,
+) {
+    let mut layer = Gray::new(img.w, img.h, 255);
+    crate::raster::draw_page_footer(&mut layer, geo, desc, title);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            if layer.get(x, y) == 0 {
+                img.set(x, y, [0, 0, 0]);
+                kmask.set(x, y, 0);
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ decoding
 
 /// Paper white per channel, on a coarse grid.
@@ -605,6 +626,32 @@ pub fn plane_warp(
     planes: usize,
     cell_px: f64,
 ) -> Option<PlaneWarp> {
+    plane_warp_per_plane(
+        img,
+        &|_, cx, cy| warped(cx, cy),
+        cols,
+        rows,
+        f,
+        unit,
+        planes,
+        cell_px,
+    )
+}
+
+/// Variant of [`plane_warp`] accepting an independent per-plane base geometry
+/// (e.g. per-channel R/G/B sync-mark tracking for camera lateral chromatic
+/// aberration).
+#[allow(clippy::too_many_arguments)]
+pub fn plane_warp_per_plane(
+    img: &Rgb,
+    warped: &dyn Fn(usize, f64, f64) -> Point,
+    cols: usize,
+    rows: usize,
+    f: usize,
+    unit: usize,
+    planes: usize,
+    cell_px: f64,
+) -> Option<PlaneWarp> {
     let strips = reg_strips_for(cols, rows, f, unit);
     let mut delta = [[(0.0, 0.0); 4]; 3];
     let mut y0 = [0.0f64; 3];
@@ -614,7 +661,7 @@ pub fn plane_warp(
         let ch = PLANE_CHANNEL[p];
         for (k, &(sx, sy)) in strips.iter().enumerate() {
             let (cx, cy) = reg_mark_centre(sx, sy, unit, p);
-            let pred = warped(cx, cy);
+            let pred = warped(p, cx, cy);
             // Two passes: a wide window to find it, then a tight one centred on
             // that estimate, so nothing outside the mark's white surround can
             // drag the centroid.

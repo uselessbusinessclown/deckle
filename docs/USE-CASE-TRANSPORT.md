@@ -117,22 +117,22 @@ together; parity is protecting against a crease, a coffee ring and a bad scan, n
 one envelope of six going missing. If the sheets will be split across couriers, raise it —
 `deckle estimate` prints the real tolerance.
 
-**Documentation: your call.** `--no-bootstrap` saves three sheets and is defensible when
+**Documentation: your call.** `--no-bootstrap` saves two sheets and is defensible when
 you control both ends and will have Deckle at the destination. Leave it on if anyone else
 might have to read the sheets, or if plans may change.
 
 ## Sizing
 
-At 30% parity, on encrypted (therefore incompressible) input, so these are exact.
+At 30% parity, on encrypted (therefore incompressible) input, so these are exact (A4, format v2).
 
 | Payload | 254 µm black | 169 µm black | 169 µm `cm` | 169 µm `cmy` |
 |---|---|---|---|---|
 | Keys, a credential set (32 KiB) | 1 | 1 | 1 | 1 |
 | A working document set (256 KiB) | 6 | 3 | 2 | 1 |
-| 1 MiB | 23 | 10 | 5 | 4 |
-| 5 MiB | 113 | 50 | 25 | 17 |
+| 1 MiB | 21 | 10 | 5 | 4 |
+| 5 MiB | 104 | 46 | 24 | 16 |
 
-Add three sheets for the bootstrap page unless you drop it.
+Add two sheets for the bootstrap page unless you drop it (plus an Index Sheet on multi-page jobs).
 
 A realistic ceiling is a few megabytes. Beyond that the stack of paper stops being
 inconspicuous and starts being luggage — and at that point the honest answer is that
@@ -144,15 +144,15 @@ Deckle is the wrong tool and the material should go by some other route.
   A laser page tolerates being folded, and colour toner tolerates it better than colour
   ink.
 - **Do not fold along a column of cells if you can help it** — though the interleaving is
-  designed for exactly this, and measured, a black page survives thirty-two fold lines.
+  designed for exactly this, and measured, a black page survives twenty-four+ fold lines.
 - **Verify before you travel.** Scan your own printed sheets, decode them, check that the
   hash verifies and the reported correction margin says *healthy*. Do this on the actual
   printer you used. An untested stack of paper is worse than useless, because you will
   act as though the data arrived.
-- **Know how you will read it back.** A flatbed scanner at 600 dpi. A phone camera will
-  read the bootstrap page but **cannot** read the dense data grid — that is a scanner's
-  job, and there is no way around it. Confirm one exists at the destination before you
-  rely on this.
+- **Know how you will read it back.** A flatbed scanner at 600 dpi is the primary route.
+  A phone camera at 254 µm black now decodes as a fallback ([PROTOTYPE.md](PROTOTYPE.md) §4.16),
+  but consumes far more correction headroom than a flatbed — confirm a scanner exists at
+  the destination for denser or colour tiers.
 - **Destroy the sheets after use.** They do not stop being the data when you are done.
   Shred or burn; a page in a bin is a page in a bin.
 

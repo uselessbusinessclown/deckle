@@ -13,8 +13,9 @@ qrcodegen = "1.8"
 flate2 = "1"
 # Pure-Rust LZMA encoder/decoder (MSRV 1.74); decoded by Python 3 stdlib `lzma`.
 lzma-rust2 = "0.2.2"
-
-[dev-dependencies]
-# An independent QR decoder, so the bootstrap page's central claim - that a
-# commodity reader can extract the programs - is tested rather than asserted.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Standard age scrypt passphrase encryption (PLAN.md §9.6, MSRV 1.74).
+age = "0.12.1"
+# Pure-Rust QR decoder for DKLI1 Index Sheets and bootstrap verification.
 rqrr = "0.10"

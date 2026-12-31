@@ -21,6 +21,31 @@ pub struct FileEntry {
     pub data: Vec<u8>,
 }
 
+/// Normalize a file path for archive storage or extraction: uses `/` separators,
+/// strips leading `/` or `./`, and rejects `..`, NUL bytes, empty paths, and
+/// Windows drive prefixes so multi-directory archives extract safely everywhere.
+pub fn sanitize_rel_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 /// Serialise the manifest and file bodies into the pre-compression stream.
 pub fn build_plain_stream(files: &[FileEntry]) -> (Vec<u8>, [u8; 16]) {
     let mut ident = Vec::new();
@@ -439,14 +464,24 @@ impl EncodedPage {
         &self,
         geo: &PageGeometry,
     ) -> (crate::bitmap::Scan, Option<crate::bitmap::Gray>) {
+        self.render_masked_titled(geo, None)
+    }
+
+    /// Render with an optional archive title stamped into the bottom-margin
+    /// human-readable micro-footer (in pure K black ink, zero cell loss).
+    pub fn render_masked_titled(
+        &self,
+        geo: &PageGeometry,
+        title: Option<&str>,
+    ) -> (crate::bitmap::Scan, Option<crate::bitmap::Gray>) {
         if geo.ink == InkPlanes::K {
             let mono: Vec<bool> = self.cells.iter().map(|&c| c != 0).collect();
-            (
-                crate::bitmap::Scan::grey(raster::render(geo, &mono, &self.strip)),
-                None,
-            )
+            let mut img = raster::render(geo, &mono, &self.strip);
+            raster::draw_page_footer(&mut img, geo, &self.descriptor, title);
+            (crate::bitmap::Scan::grey(img), None)
         } else {
-            let (rgb, k) = crate::colour::render_masked(geo, &self.cells, &self.strip);
+            let (mut rgb, mut k) = crate::colour::render_masked(geo, &self.cells, &self.strip);
+            crate::colour::draw_page_footer(&mut rgb, &mut k, geo, &self.descriptor, title);
             (crate::bitmap::Scan::colour(rgb), Some(k))
         }
     }
@@ -472,152 +507,192 @@ impl Encoded {
     }
 }
 
-pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError> {
-    if files.len() > u16::MAX as usize {
-        return Err(LayoutError::InvalidConfig(format!(
-            "too many input files ({}); maximum is {}",
-            files.len(),
-            u16::MAX
-        )));
-    }
-    for f in files {
-        if f.name.len() > u16::MAX as usize {
+/// Streaming page-by-page encoder for large multi-page archives and mass print
+/// queues. Holds only the framed data/parity blocks in memory and builds/renders
+/// one sheet at a time on demand.
+pub struct EncodeSession {
+    pub plan: DocPlan,
+    pub doc_uuid: [u8; 16],
+    pub plain_sha256: [u8; 32],
+    pub compression: u8,
+    pub encryption: u8,
+    pub format_version: FormatVersion,
+    pub ink_planes: InkPlanes,
+    pub render_dpi: u32,
+    pub payload_len: usize,
+    data: Vec<Block>,
+    parity: Vec<Block>,
+    /// Indices into `(is_parity, vec_index)` in printed sequence order.
+    seq_order: Vec<(bool, usize)>,
+    slot_order: Vec<usize>,
+}
+
+impl EncodeSession {
+    pub fn new(
+        cfg: &Config,
+        files: &[FileEntry],
+        passphrase: Option<&str>,
+    ) -> Result<Self, LayoutError> {
+        if files.len() > u16::MAX as usize {
             return Err(LayoutError::InvalidConfig(format!(
-                "filename '{}' exceeds 65535 bytes",
-                f.name
+                "too many input files ({}); maximum is {}",
+                files.len(),
+                u16::MAX
             )));
         }
-    }
-    let (plainf, uuid) = build_plain_stream(files);
-    let plain_hash = sha256(&plainf);
-    let (payload, comp) = compress_stream_with(&plainf, cfg.compression);
-    if payload.len() > u32::MAX as usize {
-        return Err(LayoutError::InvalidConfig(
-            "compressed payload exceeds 4 GiB descriptor limit".into(),
-        ));
-    }
-    let p = plan(cfg, payload.len())?;
-    if p.pages > u16::MAX as usize {
-        return Err(LayoutError::InvalidConfig(format!(
-            "archive requires {} pages; descriptor supports at most {}",
-            p.pages,
-            u16::MAX
-        )));
-    }
-    if p.total_blocks >= crate::block::FILLER_INDEX as usize {
-        return Err(LayoutError::InvalidConfig(format!(
-            "archive requires {} blocks; 24-bit block index supports at most {}",
-            p.total_blocks,
-            crate::block::FILLER_INDEX - 1
-        )));
-    }
-    if p.blocks_per_sheet > u16::MAX as usize {
-        return Err(LayoutError::InvalidConfig(format!(
-            "sheet holds {} blocks; descriptor supports at most {}",
-            p.blocks_per_sheet,
-            u16::MAX
-        )));
-    }
-    let ecc = p.geo.ecc;
-    let per = p.payload_per_block;
-
-    // Data blocks.
-    let mut data: Vec<Block> = Vec::with_capacity(p.data_blocks);
-    for i in 0..p.data_blocks {
-        let mut buf = vec![0u8; per];
-        let s = i * per;
-        let e = ((i + 1) * per).min(payload.len());
-        if s < payload.len() {
-            buf[..e - s].copy_from_slice(&payload[s..e]);
-        }
-        data.push(Block {
-            index: i as u32,
-            flags: 0,
-            payload: buf,
-        });
-    }
-
-    // Parity blocks, one group at a time.
-    let mut parity: Vec<Block> = Vec::with_capacity(p.parity_blocks);
-    if p.group_parity > 0 {
-        for g in 0..p.groups {
-            let s = g * p.group_data;
-            let e = ((g + 1) * p.group_data).min(p.data_blocks);
-            let payloads: Vec<Vec<u8>> = data[s..e].iter().map(|b| b.payload.clone()).collect();
-            for (j, par) in fec::encode_group(&payloads, p.group_parity)
-                .into_iter()
-                .enumerate()
-            {
-                parity.push(Block {
-                    index: (p.data_blocks + g * p.group_parity + j) as u32,
-                    flags: FLAG_PARITY,
-                    payload: par,
-                });
+        for f in files {
+            if f.name.len() > u16::MAX as usize {
+                return Err(LayoutError::InvalidConfig(format!(
+                    "filename '{}' exceeds 65535 bytes",
+                    f.name
+                )));
             }
         }
-    }
+        let (plainf, uuid) = build_plain_stream(files);
+        let plain_hash = sha256(&plainf);
+        let (compressed, comp) = compress_stream_with(&plainf, cfg.compression);
+        let (payload, enc_scheme) = match passphrase {
+            Some(pass) => {
+                let ct = crate::crypto::encrypt_passphrase(&compressed, pass)
+                    .map_err(LayoutError::InvalidConfig)?;
+                (ct, ENCRYPTION_AGE_SCRYPT)
+            }
+            None => (compressed, ENCRYPTION_NONE),
+        };
+        if payload.len() > u32::MAX as usize {
+            return Err(LayoutError::InvalidConfig(
+                "compressed payload exceeds 4 GiB descriptor limit".into(),
+            ));
+        }
+        let p = plan(cfg, payload.len())?;
+        if p.pages > u16::MAX as usize {
+            return Err(LayoutError::InvalidConfig(format!(
+                "archive requires {} pages; descriptor supports at most {}",
+                p.pages,
+                u16::MAX
+            )));
+        }
+        if p.total_blocks >= crate::block::FILLER_INDEX as usize {
+            return Err(LayoutError::InvalidConfig(format!(
+                "archive requires {} blocks; 24-bit block index supports at most {}",
+                p.total_blocks,
+                crate::block::FILLER_INDEX - 1
+            )));
+        }
+        if p.blocks_per_sheet > u16::MAX as usize {
+            return Err(LayoutError::InvalidConfig(format!(
+                "sheet holds {} blocks; descriptor supports at most {}",
+                p.blocks_per_sheet,
+                u16::MAX
+            )));
+        }
+        let per = p.payload_per_block;
 
-    // Printed order: stripe across groups so one lost sheet costs each group
-    // an equal, recoverable share.
-    let mut seq: Vec<&Block> = Vec::with_capacity(p.total_blocks);
-    let per_group: Vec<(usize, usize)> = (0..p.groups)
-        .map(|g| {
-            let ds = g * p.group_data;
-            let de = ((g + 1) * p.group_data).min(p.data_blocks);
-            (ds, de)
-        })
-        .collect();
-    let longest = per_group.iter().map(|(s, e)| e - s).max().unwrap_or(0) + p.group_parity;
-    for t in 0..longest {
-        for g in 0..p.groups {
-            let (s, e) = per_group[g];
-            let dn = e - s;
-            if t < dn {
-                seq.push(&data[s + t]);
-            } else if t - dn < p.group_parity {
-                let pi = g * p.group_parity + (t - dn);
-                if pi < parity.len() {
-                    seq.push(&parity[pi]);
+        let mut data: Vec<Block> = Vec::with_capacity(p.data_blocks);
+        for i in 0..p.data_blocks {
+            let mut buf = vec![0u8; per];
+            let s = i * per;
+            let e = ((i + 1) * per).min(payload.len());
+            if s < payload.len() {
+                buf[..e - s].copy_from_slice(&payload[s..e]);
+            }
+            data.push(Block {
+                index: i as u32,
+                flags: 0,
+                payload: buf,
+            });
+        }
+
+        let mut parity: Vec<Block> = Vec::with_capacity(p.parity_blocks);
+        if p.group_parity > 0 {
+            for g in 0..p.groups {
+                let s = g * p.group_data;
+                let e = ((g + 1) * p.group_data).min(p.data_blocks);
+                let payloads: Vec<Vec<u8>> = data[s..e].iter().map(|b| b.payload.clone()).collect();
+                for (j, par) in fec::encode_group(&payloads, p.group_parity)
+                    .into_iter()
+                    .enumerate()
+                {
+                    parity.push(Block {
+                        index: (p.data_blocks + g * p.group_parity + j) as u32,
+                        flags: FLAG_PARITY,
+                        payload: par,
+                    });
                 }
             }
         }
-    }
-    debug_assert_eq!(seq.len(), p.total_blocks);
 
-    // Order the page's codeword slots so that consecutive blocks land in
-    // different ink planes and different bands. Filling plane 0 first would put
-    // a small archive entirely in one ink, and losing that ink would then lose
-    // everything - exactly what giving each plane its own codewords is meant to
-    // prevent.
-    let order = codeword_order(&p.geo.bands, p.geo.ink.count());
-    let ver = cfg.format_version;
-    let mut pages = Vec::with_capacity(p.pages);
-    for pi in 0..p.pages {
-        let (s, e) = p.sheet_block_range(pi);
-        let real = e - s;
-        let mut cws: Vec<Vec<u8>> = (0..p.blocks_per_page)
-            .map(|i| {
-                raster::filler_block_for(ecc, ver, (pi as u64) << 32 | i as u64)
-                    .to_codeword_for(ecc, ver)
+        let mut seq_order: Vec<(bool, usize)> = Vec::with_capacity(p.total_blocks);
+        let per_group: Vec<(usize, usize)> = (0..p.groups)
+            .map(|g| {
+                let ds = g * p.group_data;
+                let de = ((g + 1) * p.group_data).min(p.data_blocks);
+                (ds, de)
             })
             .collect();
-        for (i, blk) in seq[s..e].iter().enumerate() {
-            cws[order[i]] = blk.to_codeword_for(ecc, ver);
+        let longest = per_group.iter().map(|(s, e)| e - s).max().unwrap_or(0) + p.group_parity;
+        for t in 0..longest {
+            for g in 0..p.groups {
+                let (s, e) = per_group[g];
+                let dn = e - s;
+                if t < dn {
+                    seq_order.push((false, s + t));
+                } else if t - dn < p.group_parity {
+                    let pi = g * p.group_parity + (t - dn);
+                    if pi < parity.len() {
+                        seq_order.push((true, pi));
+                    }
+                }
+            }
         }
+        debug_assert_eq!(seq_order.len(), p.total_blocks);
+
+        let slot_order = codeword_order(&p.geo.bands, p.geo.ink.count());
+        Ok(Self {
+            plan: p,
+            doc_uuid: uuid,
+            plain_sha256: plain_hash,
+            compression: comp,
+            encryption: enc_scheme,
+            format_version: cfg.format_version,
+            ink_planes: cfg.ink_planes,
+            render_dpi: cfg.render_dpi,
+            payload_len: payload.len(),
+            data,
+            parity,
+            seq_order,
+            slot_order,
+        })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.plan.pages
+    }
+
+    pub fn estimate(&self, input_bytes: usize) -> Estimate {
+        build_estimate(input_bytes, self.compression, self.plan.clone())
+    }
+
+    /// Build the [`Descriptor`] for data page `pi` (`0..page_count()`) without
+    /// allocating any cell grid or pixel buffers.
+    pub fn descriptor(&self, pi: usize) -> Descriptor {
+        let p = &self.plan;
+        let ecc = p.geo.ecc;
+        let (s, e) = p.sheet_block_range(pi);
+        let real = e - s;
         let seed = (pi as u64).wrapping_mul(2_654_435_761) as u32;
-        let desc = Descriptor {
-            format_version: match (ver, cfg.ink_planes) {
+        Descriptor {
+            format_version: match (self.format_version, self.ink_planes) {
                 (FormatVersion::V1, InkPlanes::K) => FORMAT_VERSION_V1,
                 (FormatVersion::V1, _) => FORMAT_VERSION_V1_COLOUR,
                 (FormatVersion::V2, InkPlanes::K) => FORMAT_VERSION,
                 (FormatVersion::V2, _) => FORMAT_VERSION_COLOUR,
             },
             symbology_id: SYMBOLOGY_RASTER_K,
-            doc_uuid: uuid,
-            plain_sha256_pre: plain_hash[..8].try_into().unwrap(),
+            doc_uuid: self.doc_uuid,
+            plain_sha256_pre: self.plain_sha256[..8].try_into().unwrap(),
             page_index: pi as u16,
             page_count: p.pages as u16,
-            // Record the size actually printed, which follows the dot count.
             cell_um: (p.geo.cell_mm * 1000.0).round() as u16,
             grid_cols: p.geo.cols as u16,
             grid_rows: p.geo.rows as u16,
@@ -626,11 +701,11 @@ pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError>
             interleave_seed: seed,
             rs_n: RS_N as u8,
             rs_k: ecc.k() as u8,
-            block_payload: per as u8,
+            block_payload: p.payload_per_block as u8,
             seq_start: s as u32,
             block_count: real as u16,
-            compression: comp,
-            encryption: 0,
+            compression: self.compression,
+            encryption: self.encryption,
             fec_scheme: if p.group_parity > 0 {
                 FEC_RS8_CAUCHY
             } else {
@@ -640,25 +715,57 @@ pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError>
             fec_parity_blocks: p.group_parity as u32,
             total_data_blocks: p.data_blocks as u32,
             total_blocks: p.total_blocks as u32,
-            payload_len: payload.len() as u32,
-            render_dpi: cfg.render_dpi as u16,
+            payload_len: self.payload_len as u32,
+            render_dpi: self.render_dpi as u16,
             provenance: PROVENANCE_BLIND,
             flags: 0,
             band_rows: p.geo.band_rows as u16,
-            ink_planes: cfg.ink_planes.code(),
-            cal_period: if cfg.ink_planes == InkPlanes::K {
+            ink_planes: self.ink_planes.code(),
+            cal_period: if self.ink_planes == InkPlanes::K {
                 0
             } else {
                 CAL_PERIOD as u8
             },
-            cal_patch_cells: if cfg.ink_planes == InkPlanes::K {
+            cal_patch_cells: if self.ink_planes == InkPlanes::K {
                 0
             } else {
                 CAL_BLOCK as u8
             },
-            plane_reg_spec: if cfg.ink_planes == InkPlanes::K { 0 } else { 1 },
-        };
-        let cells = if cfg.ink_planes == InkPlanes::K {
+            plane_reg_spec: if self.ink_planes == InkPlanes::K {
+                0
+            } else {
+                1
+            },
+        }
+    }
+
+    pub fn descriptors(&self) -> Vec<Descriptor> {
+        (0..self.plan.pages).map(|pi| self.descriptor(pi)).collect()
+    }
+
+    /// Encode a single data sheet (`0..page_count()`) on demand.
+    pub fn encode_page(&self, pi: usize) -> EncodedPage {
+        let p = &self.plan;
+        let ecc = p.geo.ecc;
+        let ver = self.format_version;
+        let (s, e) = p.sheet_block_range(pi);
+        let mut cws: Vec<Vec<u8>> = (0..p.blocks_per_page)
+            .map(|i| {
+                raster::filler_block_for(ecc, ver, (pi as u64) << 32 | i as u64)
+                    .to_codeword_for(ecc, ver)
+            })
+            .collect();
+        for (i, &(is_par, idx)) in self.seq_order[s..e].iter().enumerate() {
+            let blk = if is_par {
+                &self.parity[idx]
+            } else {
+                &self.data[idx]
+            };
+            cws[self.slot_order[i]] = blk.to_codeword_for(ecc, ver);
+        }
+        let desc = self.descriptor(pi);
+        let seed = desc.interleave_seed;
+        let cells = if self.ink_planes == InkPlanes::K {
             raster::build_cells(&p.geo, &cws, pi as u16, seed)
                 .into_iter()
                 .map(|b| b as u8)
@@ -666,18 +773,51 @@ pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError>
         } else {
             crate::colour::build_cells(&p.geo, &cws, pi as u16, seed)
         };
-        pages.push(EncodedPage {
+        EncodedPage {
             cells,
             strip: raster::build_descriptor_strip(&desc),
             descriptor: desc,
-        });
+        }
     }
 
+    /// Build the [`crate::index::ArchiveIndex`] for this session.
+    pub fn build_index(
+        &self,
+        files: &[FileEntry],
+        bootstrap_sheets: usize,
+        opts: &crate::index::IndexOptions,
+    ) -> crate::index::ArchiveIndex {
+        let descs = self.descriptors();
+        crate::index::build_archive_index(
+            &self.plan,
+            &descs,
+            &self.doc_uuid,
+            &self.plain_sha256,
+            files,
+            bootstrap_sheets,
+            opts,
+        )
+    }
+}
+
+pub fn encode(cfg: &Config, files: &[FileEntry]) -> Result<Encoded, LayoutError> {
+    encode_with_options(cfg, files, None)
+}
+
+pub fn encode_with_options(
+    cfg: &Config,
+    files: &[FileEntry],
+    passphrase: Option<&str>,
+) -> Result<Encoded, LayoutError> {
+    let session = EncodeSession::new(cfg, files, passphrase)?;
+    let pages: Vec<EncodedPage> = (0..session.page_count())
+        .map(|pi| session.encode_page(pi))
+        .collect();
     Ok(Encoded {
-        plan: p,
+        plan: session.plan,
         pages,
-        doc_uuid: uuid,
-        plain_sha256: plain_hash,
+        doc_uuid: session.doc_uuid,
+        plain_sha256: session.plain_sha256,
     })
 }
 
@@ -712,128 +852,414 @@ impl Recovery {
 /// Reassemble a document from decoded pages. Pages may arrive in any order and
 /// the same page may be supplied more than once; the better read of each block wins.
 pub fn reassemble(pages: Vec<crate::raster::PageDecode>) -> Result<Recovery, String> {
-    let mut r = Recovery::default();
-    if pages.is_empty() {
-        return Err("no pages decoded".into());
-    }
-    let desc = pages[0].descriptor.clone();
-    let mut best: std::collections::HashMap<u32, (Vec<u8>, f64)> = Default::default();
+    reassemble_with_passphrase(pages, None)
+}
 
-    for pd in &pages {
-        if pd.descriptor.doc_uuid != desc.doc_uuid {
-            return Err(format!(
-                "page {} belongs to a different document ({}), not {}",
-                pd.descriptor.page_index,
-                crate::sha256::hex(&pd.descriptor.doc_uuid[..4]),
-                crate::sha256::hex(&desc.doc_uuid[..4])
-            ));
+/// As [`reassemble`], supplying an optional `age` passphrase for encrypted archives.
+pub fn reassemble_with_passphrase(
+    pages: Vec<crate::raster::PageDecode>,
+    passphrase: Option<&str>,
+) -> Result<Recovery, String> {
+    let mut sess = RecoverySession::new();
+    for pd in pages {
+        sess.add_page(pd)?;
+    }
+    sess.finish(passphrase)
+}
+
+/// Outcome of feeding one scanned image into a [`RecoverySession`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PageScanOutcome {
+    IndexLoaded {
+        doc_uuid: String,
+        title: String,
+        data_sheets: usize,
+        file_count: usize,
+        redacted: bool,
+    },
+    DataPage {
+        page_index: u16,
+        page_count: u16,
+        blocks_read: usize,
+        erased: usize,
+        worst_margin: f64,
+        improved_blocks: usize,
+    },
+}
+
+/// Live per-sheet summary inside [`RecoveryStatus`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SheetRecoveryInfo {
+    pub page: u16,
+    pub scans: usize,
+    pub best_worst_margin: f64,
+    pub last_erased: usize,
+}
+
+/// Structured live progress snapshot for desktop and mobile scan wizards.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecoveryStatus {
+    pub doc_uuid: Option<String>,
+    pub title: Option<String>,
+    pub index_loaded: bool,
+    pub encrypted: bool,
+    pub pages_expected: usize,
+    pub pages_seen: Vec<u16>,
+    pub pages_missing: Vec<u16>,
+    pub total_scans: usize,
+    pub data_blocks_have: usize,
+    pub data_blocks_total: usize,
+    pub parity_blocks_have: usize,
+    pub can_reconstruct: bool,
+    pub worst_margin: f64,
+    pub sheets: Vec<SheetRecoveryInfo>,
+}
+
+/// Stateful incremental recovery session: accepts Index Sheets and Data Sheets
+/// in any order, deduplicates rescans by keeping the lowest correction margin
+/// per block, and reports live sheet/parity progress while scanning.
+#[derive(Default)]
+pub struct RecoverySession {
+    index: Option<crate::index::ArchiveIndex>,
+    descriptor: Option<Descriptor>,
+    doc_uuid: Option<[u8; 16]>,
+    best_blocks: std::collections::HashMap<u32, (Vec<u8>, f64)>,
+    sheet_info: std::collections::BTreeMap<u16, SheetRecoveryInfo>,
+    total_scans: usize,
+}
+
+impl RecoverySession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn index(&self) -> Option<&crate::index::ArchiveIndex> {
+        self.index.as_ref()
+    }
+
+    /// Attach a decoded [`crate::index::ArchiveIndex`] (e.g. from scanning Sheet 0).
+    pub fn set_index(&mut self, idx: crate::index::ArchiveIndex) -> Result<(), String> {
+        let uuid = parse_uuid_hex(&idx.doc_uuid)?;
+        if let Some(cur) = self.doc_uuid {
+            if cur != uuid {
+                return Err(format!(
+                    "index sheet belongs to document {}, not {}",
+                    &idx.doc_uuid[..8],
+                    crate::sha256::hex(&cur[..4])
+                ));
+            }
+        } else {
+            self.doc_uuid = Some(uuid);
         }
-        r.pages_read += 1;
+        self.index = Some(idx);
+        Ok(())
+    }
+
+    /// Decode and ingest one scanned image (automatically detects `DKLI1` Index
+    /// Sheets vs data pages).
+    pub fn add_scan(&mut self, scan: &crate::bitmap::Scan) -> Result<PageScanOutcome, String> {
+        match crate::raster::decode_scan(scan) {
+            Ok(pd) => {
+                let page_index = pd.descriptor.page_index;
+                let page_count = pd.descriptor.page_count;
+                let blocks_read = pd.blocks.len();
+                let erased = pd.erased;
+                let worst_margin = pd.worst_margin;
+                let improved_blocks = self.add_page(pd)?;
+                Ok(PageScanOutcome::DataPage {
+                    page_index,
+                    page_count,
+                    blocks_read,
+                    erased,
+                    worst_margin,
+                    improved_blocks,
+                })
+            }
+            Err(data_err) => {
+                // Check if this scan is a DKLI1 Index Sheet before failing.
+                if let Ok(idx) = crate::index::decode_index_images(&[&scan.structure]) {
+                    let out = PageScanOutcome::IndexLoaded {
+                        doc_uuid: idx.doc_uuid.clone(),
+                        title: idx.title.clone(),
+                        data_sheets: idx.data_sheets,
+                        file_count: idx.file_count,
+                        redacted: idx.redacted,
+                    };
+                    self.set_index(idx)?;
+                    return Ok(out);
+                }
+                Err(data_err.to_string())
+            }
+        }
+    }
+
+    /// Ingest an already-decoded data page. Returns the number of newly added or
+    /// margin-improved blocks.
+    pub fn add_page(&mut self, pd: crate::raster::PageDecode) -> Result<usize, String> {
+        if let Some(cur) = self.doc_uuid {
+            if pd.descriptor.doc_uuid != cur {
+                return Err(format!(
+                    "page {} belongs to a different document ({}), not {}",
+                    pd.descriptor.page_index,
+                    crate::sha256::hex(&pd.descriptor.doc_uuid[..4]),
+                    crate::sha256::hex(&cur[..4])
+                ));
+            }
+        } else {
+            self.doc_uuid = Some(pd.descriptor.doc_uuid);
+        }
+        if self.descriptor.is_none() {
+            self.descriptor = Some(pd.descriptor.clone());
+        }
+        self.total_scans += 1;
+
+        let page_num = pd.descriptor.page_index + 1;
+        let entry = self
+            .sheet_info
+            .entry(page_num)
+            .or_insert_with(|| SheetRecoveryInfo {
+                page: page_num,
+                scans: 0,
+                best_worst_margin: f64::INFINITY,
+                last_erased: pd.erased,
+            });
+        entry.scans += 1;
+        if pd.worst_margin < entry.best_worst_margin {
+            entry.best_worst_margin = pd.worst_margin;
+        }
+        entry.last_erased = pd.erased;
+
+        let mut improved = 0usize;
         for b in &pd.blocks {
             if b.block.is_filler() {
                 continue;
             }
-            match best.entry(b.block.index) {
+            match self.best_blocks.entry(b.block.index) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert((b.block.payload.clone(), b.margin));
+                    improved += 1;
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => {
                     if b.margin < o.get().1 {
                         o.insert((b.block.payload.clone(), b.margin));
+                        improved += 1;
                     }
                 }
             }
         }
+        Ok(improved)
     }
-    r.worst_margin = best.values().map(|(_, m)| *m).fold(0.0, f64::max);
-    r.mean_margin = if best.is_empty() {
-        0.0
-    } else {
-        best.values().map(|(_, m)| *m).sum::<f64>() / best.len() as f64
-    };
 
-    let nd = desc.total_data_blocks as usize;
-    let gd = desc.fec_data_blocks.max(1) as usize;
-    let gp = desc.fec_parity_blocks as usize;
-    let groups = nd.div_ceil(gd);
-    let mut data: Vec<Option<Vec<u8>>> = (0..nd)
-        .map(|i| best.get(&(i as u32)).map(|(p, _)| p.clone()))
-        .collect();
-    r.blocks_recovered = data.iter().filter(|d| d.is_some()).count();
-
-    if gp > 0 {
-        if desc.fec_scheme != FEC_RS8_CAUCHY {
-            return Err(format!("unknown FEC scheme {}", desc.fec_scheme));
-        }
+    /// Compute whether every FEC group currently has enough surviving blocks to
+    /// reconstruct the full archive right now (even if some sheets are missing).
+    pub fn can_reconstruct(&self) -> bool {
+        let Some(desc) = &self.descriptor else {
+            return false;
+        };
+        let nd = desc.total_data_blocks as usize;
+        let gd = desc.fec_data_blocks.max(1) as usize;
+        let gp = desc.fec_parity_blocks as usize;
+        let groups = nd.div_ceil(gd);
         for g in 0..groups {
             let s = g * gd;
             let e = ((g + 1) * gd).min(nd);
-            if data[s..e].iter().all(|d| d.is_some()) {
+            let need = e - s;
+            let have_data = (s..e)
+                .filter(|&i| self.best_blocks.contains_key(&(i as u32)))
+                .count();
+            if have_data == need {
                 continue;
             }
-            let parity: Vec<Option<Vec<u8>>> = (0..gp)
-                .map(|j| {
-                    best.get(&((nd + g * gp + j) as u32))
-                        .map(|(p, _)| p.clone())
-                })
-                .collect();
-            let mut slice: Vec<Option<Vec<u8>>> = data[s..e].to_vec();
-            match fec::decode_group(&mut slice, &parity, desc.block_payload as usize) {
-                Ok(n) => {
-                    r.blocks_from_parity += n;
-                    data[s..e].clone_from_slice(&slice);
-                }
-                Err(fec::FecError::InsufficientBlocks { have, need }) => {
-                    return Err(format!(
-                        "group {g} has {have} of {need} blocks; not enough parity survived. \
-                         Rescan any pages that failed, or the archive is short {} blocks.",
-                        need - have
-                    ))
-                }
-                Err(e) => return Err(format!("group {g}: {e:?}")),
+            let have_par = (0..gp)
+                .filter(|&j| self.best_blocks.contains_key(&((nd + g * gp + j) as u32)))
+                .count();
+            if have_data + have_par < need {
+                return false;
             }
+        }
+        true
+    }
+
+    pub fn status(&self) -> RecoveryStatus {
+        let pages_expected = self
+            .descriptor
+            .as_ref()
+            .map(|d| d.page_count as usize)
+            .or_else(|| self.index.as_ref().map(|i| i.data_sheets))
+            .unwrap_or(0);
+        let pages_seen: Vec<u16> = self.sheet_info.keys().copied().collect();
+        let pages_missing: Vec<u16> = (1..=pages_expected as u16)
+            .filter(|p| !self.sheet_info.contains_key(p))
+            .collect();
+        let nd = self
+            .descriptor
+            .as_ref()
+            .map(|d| d.total_data_blocks as usize)
+            .unwrap_or(0);
+        let data_blocks_have = (0..nd)
+            .filter(|&i| self.best_blocks.contains_key(&(i as u32)))
+            .count();
+        let parity_blocks_have = self
+            .best_blocks
+            .keys()
+            .filter(|&&k| (k as usize) >= nd)
+            .count();
+        let worst_margin = self
+            .best_blocks
+            .values()
+            .map(|(_, m)| *m)
+            .fold(0.0, f64::max);
+        let encrypted = self
+            .descriptor
+            .as_ref()
+            .map(|d| d.encryption != ENCRYPTION_NONE)
+            .or_else(|| self.index.as_ref().map(|i| i.encryption != "none"))
+            .unwrap_or(false);
+        RecoveryStatus {
+            doc_uuid: self.doc_uuid.map(|u| crate::sha256::hex(&u)),
+            title: self.index.as_ref().map(|i| i.title.clone()),
+            index_loaded: self.index.is_some(),
+            encrypted,
+            pages_expected,
+            pages_seen,
+            pages_missing,
+            total_scans: self.total_scans,
+            data_blocks_have,
+            data_blocks_total: nd,
+            parity_blocks_have,
+            can_reconstruct: self.can_reconstruct(),
+            worst_margin,
+            sheets: self.sheet_info.values().cloned().collect(),
         }
     }
 
-    r.blocks_missing = data.iter().filter(|d| d.is_none()).count();
-    if r.blocks_missing > 0 {
-        return Err(format!(
-            "{} of {} data blocks are unrecoverable; {} pages read",
-            r.blocks_missing, nd, r.pages_read
-        ));
-    }
+    /// Reconstruct, optionally decrypt, decompress, verify SHA-256, and unpack files.
+    pub fn finish(&self, passphrase: Option<&str>) -> Result<Recovery, String> {
+        let mut r = Recovery {
+            pages_read: self.total_scans,
+            ..Recovery::default()
+        };
+        let Some(desc) = self.descriptor.clone() else {
+            return Err("no data pages decoded".into());
+        };
+        r.worst_margin = self
+            .best_blocks
+            .values()
+            .map(|(_, m)| *m)
+            .fold(0.0, f64::max);
+        r.mean_margin = if self.best_blocks.is_empty() {
+            0.0
+        } else {
+            self.best_blocks.values().map(|(_, m)| *m).sum::<f64>() / self.best_blocks.len() as f64
+        };
 
-    let mut payload = Vec::with_capacity(nd * desc.block_payload as usize);
-    for d in data {
-        payload.extend_from_slice(&d.unwrap());
-    }
-    if desc.payload_len as usize > payload.len() {
-        return Err(format!(
-            "descriptor payload length {} exceeds recovered block data ({} bytes)",
-            desc.payload_len,
-            payload.len()
-        ));
-    }
-    payload.truncate(desc.payload_len as usize);
+        let nd = desc.total_data_blocks as usize;
+        let gd = desc.fec_data_blocks.max(1) as usize;
+        let gp = desc.fec_parity_blocks as usize;
+        let groups = nd.div_ceil(gd);
+        let mut data: Vec<Option<Vec<u8>>> = (0..nd)
+            .map(|i| self.best_blocks.get(&(i as u32)).map(|(p, _)| p.clone()))
+            .collect();
+        r.blocks_recovered = data.iter().filter(|d| d.is_some()).count();
 
-    if desc.encryption != 0 {
-        return Err(format!(
-            "archive is encrypted (scheme {}), which this version of deckle does not decrypt",
-            desc.encryption
-        ));
-    }
+        if gp > 0 {
+            if desc.fec_scheme != FEC_RS8_CAUCHY {
+                return Err(format!("unknown FEC scheme {}", desc.fec_scheme));
+            }
+            for g in 0..groups {
+                let s = g * gd;
+                let e = ((g + 1) * gd).min(nd);
+                if data[s..e].iter().all(|d| d.is_some()) {
+                    continue;
+                }
+                let parity: Vec<Option<Vec<u8>>> = (0..gp)
+                    .map(|j| {
+                        self.best_blocks
+                            .get(&((nd + g * gp + j) as u32))
+                            .map(|(p, _)| p.clone())
+                    })
+                    .collect();
+                let mut slice: Vec<Option<Vec<u8>>> = data[s..e].to_vec();
+                match fec::decode_group(&mut slice, &parity, desc.block_payload as usize) {
+                    Ok(n) => {
+                        r.blocks_from_parity += n;
+                        data[s..e].clone_from_slice(&slice);
+                    }
+                    Err(fec::FecError::InsufficientBlocks { have, need }) => {
+                        return Err(format!(
+                            "group {g} has {have} of {need} blocks; not enough parity survived. \
+                             Rescan any pages that failed, or the archive is short {} blocks.",
+                            need - have
+                        ))
+                    }
+                    Err(e) => return Err(format!("group {g}: {e:?}")),
+                }
+            }
+        }
 
-    let plainf = match desc.compression {
-        COMPRESSION_DEFLATE => inflate(&payload).ok_or("decompression failed")?,
-        COMPRESSION_LZMA => lzma_decompress(&payload).ok_or("LZMA decompression failed")?,
-        COMPRESSION_NONE => payload,
-        other => return Err(format!("unknown compression id {other}")),
-    };
-    let h = sha256(&plainf);
-    r.hash_ok = h[..8] == desc.plain_sha256_pre;
-    r.files = parse_plain_stream(&plainf).ok_or("manifest did not parse or a file hash failed")?;
-    r.descriptor = Some(desc);
-    Ok(r)
+        r.blocks_missing = data.iter().filter(|d| d.is_none()).count();
+        if r.blocks_missing > 0 {
+            return Err(format!(
+                "{} of {} data blocks are unrecoverable; {} pages read",
+                r.blocks_missing, nd, r.pages_read
+            ));
+        }
+
+        let mut payload = Vec::with_capacity(nd * desc.block_payload as usize);
+        for d in data {
+            payload.extend_from_slice(&d.unwrap());
+        }
+        if desc.payload_len as usize > payload.len() {
+            return Err(format!(
+                "descriptor payload length {} exceeds recovered block data ({} bytes)",
+                desc.payload_len,
+                payload.len()
+            ));
+        }
+        payload.truncate(desc.payload_len as usize);
+
+        let compressed = match desc.encryption {
+            ENCRYPTION_NONE => payload,
+            ENCRYPTION_AGE_SCRYPT => {
+                let pass = passphrase.ok_or_else(|| {
+                    "archive is encrypted with age-scrypt; supply a passphrase to decrypt"
+                        .to_string()
+                })?;
+                crate::crypto::decrypt_passphrase(&payload, pass)?
+            }
+            other => {
+                return Err(format!(
+                    "archive is encrypted (scheme {other}), which this version of deckle does not decrypt"
+                ))
+            }
+        };
+
+        let plainf = match desc.compression {
+            COMPRESSION_DEFLATE => inflate(&compressed).ok_or("decompression failed")?,
+            COMPRESSION_LZMA => lzma_decompress(&compressed).ok_or("LZMA decompression failed")?,
+            COMPRESSION_NONE => compressed,
+            other => return Err(format!("unknown compression id {other}")),
+        };
+        let h = sha256(&plainf);
+        r.hash_ok = h[..8] == desc.plain_sha256_pre;
+        r.files =
+            parse_plain_stream(&plainf).ok_or("manifest did not parse or a file hash failed")?;
+        r.descriptor = Some(desc);
+        Ok(r)
+    }
+}
+
+fn parse_uuid_hex(s: &str) -> Result<[u8; 16], String> {
+    if s.len() != 32 {
+        return Err(format!("invalid doc_uuid hex length {}", s.len()));
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "invalid hex in doc_uuid".to_string())?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

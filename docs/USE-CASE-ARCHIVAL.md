@@ -126,10 +126,11 @@ not compress at all**, so for anything you encrypt these figures are exact.
 |---|---|---|
 | Keys, seeds, a few config files (up to 32 KiB) | 1 sheet | 1 sheet |
 | Password database plus key material (256 KiB) | 6 sheets | 3 sheets |
-| A document set (1 MiB) | 23 sheets | 10 sheets |
-| 5 MiB | 113 sheets | 50 sheets |
+| A document set (1 MiB) | 21 sheets | 10 sheets |
+| 5 MiB | 104 sheets | 46 sheets |
 
-Add three A4 sheets for the bootstrap page, once per archive.
+Add two A4 sheets for the bootstrap page (plus an Index Sheet for multi-page jobs),
+once per archive.
 
 Above about 200 sheets `deckle estimate` warns you, and it is right to: that is a signal
 the material belongs on offline drives with paper holding only the keys to them.

@@ -1,0 +1,12 @@
+[package]
+name = "deckle-queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Persistent mass print queue, chunked spooling, jam recovery, and OS print backends for deckle"
+
+[dependencies]
+deckle-core = { path = "../deckle-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

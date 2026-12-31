@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/deckle-core", "crates/deckle-cli"]
+members = [
+    "crates/deckle-core",
+    "crates/deckle-cli",
+    "crates/deckle-queue",
+    "crates/deckle-ffi",
+]
+exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

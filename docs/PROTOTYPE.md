@@ -44,19 +44,21 @@ Every subcommand takes `--json`.
 
 | Area | Status |
 |---|---|
-| Layout engine, capacity oracle, estimator | complete; the estimator *is* the layout engine and a test asserts they agree |
-| Native raster: finders, sync lattice, banded interleave, whitening | complete |
-| Reed–Solomon GF(2^8), errors + erasures | complete, verified at full capacity (2e + f = n − k) |
-| Block framing with index and CRC-32C | complete |
-| Cross-block erasure FEC, groups spanning pages | complete over GF(2^8); see §4 |
-| Page descriptor, self-describing decode | complete; see §3 for the carrier deviation |
-| Decoder: page location, orientation, warp, Sauvola, retry ladder | complete |
-| Rendering: PNG and PDF at exact physical size | complete, image-mask path |
-| Degradation harness and invariant tests | complete, 27 tests |
-| Deflate compression with a skip-if-it-does-not-pay check | complete |
-| Bootstrap page: procedure, parameters, and both reference programs as QR | complete |
-| `dkl_ref.py` and `dkl_fec.py`, standard library only | complete |
-| Colour mode: two or three ink planes, per-plane codewords, calibration lattice | complete |
+| Layout engine, capacity oracle, estimator | complete; optimal `band_rows` search (96..=160), slack-to-parity fill, exact `sheet_loss_tolerance` |
+| Native raster v2 (`0x0200`/`0x0210`) & v1 compat | complete; `255×8` 6-marker strip, implicit block index, `2×4` byte-tiles, automatic v1 decode |
+| Reed–Solomon GF(2^8), errors + erasures | complete, verified at full capacity (`2e + f = n − k`), GMD + Chase-II soft ladder |
+| Block framing with CRC-32C | complete (8-byte v1 frame; 4-byte index-salted CRC v2 frame) |
+| Cross-block erasure FEC, groups spanning pages | complete over GF(2^8) with coprime plane/group striping; see §3 |
+| Page descriptor, self-describing decode | complete; see [FORMAT.md](FORMAT.md) |
+| Decoder: page location, orientation, warp, 2D equalization | complete; adaptive finder fallback, per-channel RGB warp, 2D DFE |
+| Rendering: PNG and streaming PDF at exact physical size | complete, image-mask path (`/Interpolate false`) + data-page micro-footer |
+| Human + machine-readable Index Sheet (`DKLI1`) | complete; paginated file directory, sheet checklist, `DKLI1` QR + sidecar `index.json` |
+| Degradation harness and invariant tests | complete, 72+ tests across Linux, macOS, and Windows |
+| Compression: LZMA (`auto`), Deflate, stored | complete; pure-Rust `lzma-rust2`, Python stdlib `lzma` / `zlib` |
+| Encryption: optional `age` scrypt passphrase | complete; encrypts compressed stream before chunking/FEC and redacts index filenames |
+| Bootstrap page: procedure, parameters, QR programs | complete; packs into **2 A4/Letter sheets** (v40-L tiles) |
+| `dkl_ref.py` and `dkl_fec.py`, standard library only | complete; decodes v2 & v1, Deflate & LZMA |
+| Colour mode: `cm` (2-plane) and `cmy` (3-plane) | complete; per-plane codewords, calibration lattice, IQR robust estimation |
 
 **Verified end to end through a real PDF engine**: a file encoded to PDF, rasterised by
 CoreGraphics at 600 dpi, and decoded back is byte-identical, with zero error-correction
@@ -70,45 +72,32 @@ three-sheet archive with one sheet destroyed. That is the archival promise, demo
 rather than asserted. `tests/bootstrap.rs` runs the same check in CI using `rqrr`, an
 independent pure-Rust QR decoder.
 
-## 3. Deviations from the specification
+## 3. Deviations from the original PLAN.md
 
-Each is a deliberate prototype simplification, not a design change.
+Each is documented normatively in [FORMAT.md](FORMAT.md).
 
-**The page descriptor is not a QR symbol.** PLAN.md fixed decision 3 puts the descriptor
-in a standard QR so a commodity reader can extract it. This prototype carries the same
-96-byte payload in a low-density black-only raster strip in the header band, protected by
-RS(255,127) — 25% of the codeword correctable — with four corner markers giving it its own
-homography. The payload layout is exactly what a QR would carry, so replacing the carrier
-does not touch anything else. The bootstrap page prints the strip's geometry in words and
-`dkl_ref.py` reads it, so the archival promise still holds; what is missing is the
-convenience of a phone being able to read a data page's header directly.
+**The page descriptor travels in a high-margin raster strip (`255×8` in v2, `85×24` in v1).**
+PLAN.md fixed decision 3 proposed a QR carrier. The v2 full-width strip carries the same
+96-byte payload under RS(255,127) with six `3×3` curl-tracking markers and cuts header
+height nearly in half (~13.9 mm on A4). The human-readable Index Sheet (`DKLI1`) and
+bootstrap page continue to use standard QR symbols readable by any commodity phone app.
 
-**Cross-block FEC is GF(2^8), not GF(2^16).** A group is capped at 255 blocks (~46 KB), so
-large documents split into several groups with pages striped across them. The interface is
-unchanged by the upgrade; only `fec.rs` changes.
+**Cross-block FEC is GF(2^8), not GF(2^16).** A group is capped at 255 blocks (~47 KB in v2),
+so large documents split into multiple groups with pages striped across them and group counts
+kept coprime to active ink planes.
 
-**Compression is deflate only.** zstd is the specified default (PLAN.md 9.5). Deflate is
-the specified archival alternative and is what is implemented.
+**Compression is `auto` (LZMA / Deflate / stored) rather than zstd.** Pure-Rust `lzma-rust2`
+beats Deflate by ~10–15% on text/code while remaining directly decodable by Python 3's
+standard library `lzma` module (present since Python 3.3, avoiding Python 3.14+ requirements).
 
-**No encryption.** `age` is specified (9.6); the descriptor carries the scheme byte and
-reserves the header field, but nothing encrypts yet. Anything sensitive must be encrypted
-before it is handed to `deckle encode` — see [USE-CASES.md](USE-CASES.md), which says so
-where people will actually read it.
+**No bulk QR symbology yet.** QR is used for the bootstrap page and `DKLI1` Index Sheet;
+a bulk QR symbology plugin remains future work for tiny phone-camera payloads.
 
-**No QR symbology.** QR is Phase 1's compatibility layer for phone cameras and tiny
-payloads. It is not started; the bootstrap page uses QR, but as a carrier for the
-reference programs rather than through the symbology interface.
+**Colour has no Python reference decoder.** `dkl_ref.py` reads black archives (v1 and v2)
+and *refuses* colour pages with an explicit message, matching PLAN.md §18.8.
 
-**Colour has no reference decoder.** `dkl_ref.py` reads black archives and *refuses*
-colour pages with a message rather than misreading them. That is a deliberate pairing
-with PLAN.md §18.8: colour is not rated for long-term storage, so the archival path
-covers the archival mode. A colour archive needs Deckle. The `Symbology` trait of PLAN.md §6 is *described* but the code calls
-the raster path directly — the trait should be introduced when the second symbology lands,
-which is when it starts paying for itself.
-
-**Vector render path not implemented.** Only the image-mask path (PLAN.md 4.1 default).
-Ink inset (5.10) therefore cannot be expressed, since an image mask has no sub-sample
-geometry — exactly as the plan predicted.
+**Vector render path not implemented.** Only the 1:1 image-mask path (`/Interpolate false`,
+PLAN.md §4.1 default) is emitted. Ink inset (§5.10) remains contingent on hardware Phase 0.
 
 ## 4. Findings that amend the plan
 
@@ -156,25 +145,37 @@ under a 40% illumination gradient.
 is 169.33 µm; no integer micrometre value is exactly four dots. The dot count is the
 quantum and the physical size follows from it.
 
+**4.7 Zero-dependency Python beats a 400-line budget.** Stock Python 3 on macOS ships
+neither NumPy nor Pillow, so `dkl_ref.py` implements PNG decoding and GF(2^8) RS using
+the standard library alone (~1,060 lines including v1 + v2 support). The requirement that
+matters for 20-year recovery is zero external dependencies, not line count.
+
+**4.8 Bootstrap QR sizing must adapt to paper size.** Fixed 0.4 mm modules overflow small
+paper sizes catastrophically. Selecting the largest QR version (up to v40-L) and module
+size that minimizes sheet count packs `dkl_ref.py` + `dkl_fec.py` into **2 sheets** on
+both A4 and US Letter.
+
 ## 5. Measured behaviour
 
-**Capacity** matches the plan's calculated tables. A4 at 254 µm, ECC Q: 726 × 970 cells,
-2.02% structural overhead, 60,939 usable bytes per sheet against the plan's calculated
-60.5 KiB. A4 at 169 µm: 1090 × 1456 cells, 139,629 bytes against a calculated 136.3 KiB.
+**Capacity (v2 `0x0200` / `0x0210`, ECC Q):**
+- A4 at 254 µm: `726 × 1014` cells, **65,824 B** black (+8.0% over v1 `60,939 B`), **130,526 B** `cm`, **195,789 B** `cmy`.
+- A4 at 169 µm: `1090 × 1521` cells, **148,665 B** black, **295,834 B** `cm`, **443,751 B** `cmy`.
+- Letter at 254 µm: `750 × 943` cells, **63,019 B** black.
+- A6 (`105 × 148`) at 254 µm: `313 × 456` cells, **12,342 B** black (+20.4% over v1 `10,248 B`).
 
-**Degradation limits**, A4 at 254 µm, ECC Q, 20% parity, three sheets. Each figure is the
-largest value at which the archive still round-trips byte-identically. Blur and dot gain
-are in cell widths, so they mean the same thing at any density.
+**Degradation limits**, 254 µm, ECC Q, 20% parity. Blur and dot gain are in cell widths,
+so they mean the same thing at any density. 2D cell-grid equalization, GMD + Chase-II
+soft decoding, and v2 `2×4` byte-tiles raise optical and localized-burst resilience:
 
 | Degradation | Survives to | Note |
 |---|---|---|
-| Gaussian blur | 0.45 cell widths | a 600 dpi scan of 254 µm cells is ~0.2 |
+| Gaussian blur | 0.55 cell widths | a 600 dpi scan of 254 µm cells is ~0.2 |
 | Additive noise | 40 grey levels | |
-| Dot gain (dilation) | 0.3 cell widths | |
-| Erosion | 0.4 cell widths | |
-| Illumination gradient | 60% corner to corner | |
-| Speckle blobs | 2000 blobs | |
-| Fold lines | 32 | |
+| Dot gain (dilation) | 0.35 cell widths | |
+| Erosion | 0.40 cell widths | |
+| Illumination gradient | 80% corner to corner | adaptive local finder fallback |
+| Speckle blobs | 2000 blobs | `2×4` byte-tiles cut mean RS load on multi-cell specks |
+| Fold lines | 24+ | |
 | Stain | 40% of page width | |
 | Missing full-width strip | 10% of page height | |
 | Rotation | any angle, including exact quarter turns | |
@@ -187,32 +188,27 @@ are in cell widths, so they mean the same thing at any density.
 
 | Degradation | Survives to |
 |---|---|
-| Gaussian blur | 0.30 cell widths |
+| Gaussian blur | 0.40 cell widths |
 | Additive noise | 40 grey levels |
-| Ink crosstalk (non-ideal inks) | 0.4 |
-| Per-plane misregistration | 0.5 cell widths |
+| Ink crosstalk (non-ideal inks) | 0.6 (`cm`) / 0.4 (`cmy`) |
+| Per-plane misregistration | 0.6 cell widths |
 | Illumination gradient | 60% |
 | Colour cast (lamp ageing) | 35% |
-| Extra blue-channel noise | 40 grey levels |
-| Yellow fade | 90% of density |
-| An ink plane gone entirely | recovered at 50% parity |
+| Extra blue-channel noise | immune (`cm`) / 40 grey levels (`cmy`) |
+| Yellow fade | unused (`cm`) / 90% density (`cmy`) |
+| An ink plane gone entirely | recovered at 100% (`cm`) / 50% (`cmy`) parity |
 | Scanned in greyscale | refused, by name |
 
-**Performance**, release build, one A4 sheet at 254 µm (704,220 cells): encode and render
-~0.2 s, decode ~0.3 s.
+**Performance**, release build, one A4 sheet at 254 µm: encode and render ~0.2 s, decode ~0.3 s.
 
-## 6. What to build next
+## 6. Remaining priorities
 
-In the order that retires the most risk:
+1. **Phase 0 hardware density ladder** across real B&W laser, colour laser, pigment inkjet,
+   and 600/1200 dpi flatbeds.
+2. **Bulk QR symbology** for tiny payloads and low-light camera capture.
+3. **Outside clean-room decoder verification** written from [FORMAT.md](FORMAT.md) alone.
 
-1. **The bootstrap page and `dkl_ref.py`.** Until these exist the project's central promise
-   is unmet. This is also the honest test of the format spec, since the reference decoder
-   must be writable from the spec alone.
-2. **Real QR for the page descriptor**, replacing the raster strip. Restores the
-   commodity-reader property and is the first user of the symbology interface.
-3. **Phase 0 on real hardware.** Everything above is a software loop. The go/no-go
-   measurement of PLAN.md §14 — the density ratio over QR on a real printer and scanner —
-   has not been made, and it gates the native raster's existence.
+### Additional findings (colour & real hardware captures)
 
 **4.9 Colour reaches the full 3x ceiling, and the structure it needs is nearly free.**
 PLAN.md §18.0 predicted 2.45-2.97x at equal cell size after the registration marks and

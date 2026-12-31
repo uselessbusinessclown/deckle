@@ -228,6 +228,132 @@ fn write_pages_ref(
     std::fs::write(path, out)
 }
 
+/// Streaming PDF writer that writes each page's compressed image stream directly
+/// to disk as it is rendered, keeping memory usage O(1) pages even on 500-sheet
+/// mass print jobs.
+pub struct PdfWriter {
+    writer: std::io::BufWriter<std::fs::File>,
+    pos: usize,
+    w_pt: f64,
+    h_pt: f64,
+    /// Offsets of objects `3, 4, 5, ...` (3 objects per page).
+    page_obj_offsets: Vec<usize>,
+    page_ids: Vec<usize>,
+}
+
+impl PdfWriter {
+    pub fn create(path: &std::path::Path, page_w_mm: f64, page_h_mm: f64) -> std::io::Result<Self> {
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let header = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+        writer.write_all(header)?;
+        Ok(Self {
+            writer,
+            pos: header.len(),
+            w_pt: page_w_mm * 72.0 / 25.4,
+            h_pt: page_h_mm * 72.0 / 25.4,
+            page_obj_offsets: Vec::new(),
+            page_ids: Vec::new(),
+        })
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data)?;
+        self.pos += data.len();
+        Ok(())
+    }
+
+    pub fn push_page(&mut self, page: &Page) -> std::io::Result<()> {
+        let (dict, data) = match page {
+            Page::Mono(g) => (
+                format!(
+                    "<</Type/XObject/Subtype/Image/Width {}/Height {}/ImageMask true\
+                     /Decode[1 0]/BitsPerComponent 1/Interpolate false/Filter/FlateDecode",
+                    g.w, g.h
+                ),
+                flate(&pack_mask(g)),
+            ),
+            Page::IndexedCmyk { w, h, idx } => (
+                format!(
+                    "<</Type/XObject/Subtype/Image/Width {w}/Height {h}\
+                     /ColorSpace[/Indexed/DeviceCMYK {CMYK_PALETTE_MAX} <{CMYK_PALETTE_HEX}>]\
+                     /BitsPerComponent 4/Interpolate false/Filter/FlateDecode"
+                ),
+                flate(&pack_nibbles(*w, *h, idx)),
+            ),
+        };
+        let base_id = 3 + self.page_ids.len() * 3;
+        let img_id = base_id;
+        let c_id = base_id + 1;
+        let p_id = base_id + 2;
+
+        self.page_obj_offsets.push(self.pos);
+        self.write_bytes(
+            format!("{img_id} 0 obj\n{dict}/Length {}>>\nstream\n", data.len()).as_bytes(),
+        )?;
+        self.write_bytes(&data)?;
+        self.write_bytes(b"\nendstream\nendobj\n")?;
+
+        let content = format!("q {:.4} 0 0 {:.4} 0 0 cm /Im0 Do Q", self.w_pt, self.h_pt);
+        self.page_obj_offsets.push(self.pos);
+        self.write_bytes(
+            format!(
+                "{c_id} 0 obj\n<</Length {}>>\nstream\n{content}\nendstream\nendobj\n",
+                content.len()
+            )
+            .as_bytes(),
+        )?;
+
+        self.page_obj_offsets.push(self.pos);
+        self.write_bytes(
+            format!(
+                "{p_id} 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 {:.4} {:.4}]\
+                 /Resources<</XObject<</Im0 {img_id} 0 R>>>>/Contents {c_id} 0 R>>\nendobj\n",
+                self.w_pt, self.h_pt
+            )
+            .as_bytes(),
+        )?;
+        self.page_ids.push(p_id);
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<usize> {
+        let off1 = self.pos;
+        self.write_bytes(b"1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n")?;
+
+        let kids: Vec<String> = self.page_ids.iter().map(|id| format!("{id} 0 R")).collect();
+        let off2 = self.pos;
+        self.write_bytes(
+            format!(
+                "2 0 obj\n<</Type/Pages/Kids[{}]/Count {}>>\nendobj\n",
+                kids.join(" "),
+                self.page_ids.len()
+            )
+            .as_bytes(),
+        )?;
+
+        let total_objs = 2 + self.page_obj_offsets.len();
+        let xref_at = self.pos;
+        self.write_bytes(format!("xref\n0 {}\n", total_objs + 1).as_bytes())?;
+        self.write_bytes(b"0000000000 65535 f \n")?;
+        self.write_bytes(format!("{off1:010} 00000 n \n").as_bytes())?;
+        self.write_bytes(format!("{off2:010} 00000 n \n").as_bytes())?;
+        let offs = std::mem::take(&mut self.page_obj_offsets);
+        for o in offs {
+            self.write_bytes(format!("{o:010} 00000 n \n").as_bytes())?;
+        }
+        self.write_bytes(
+            format!(
+                "trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{xref_at}\n%%EOF\n",
+                total_objs + 1
+            )
+            .as_bytes(),
+        )?;
+        self.writer.flush()?;
+        Ok(self.page_ids.len())
+    }
+}
+
 /// Two 4-bit samples per byte, rows padded to a byte boundary.
 fn pack_nibbles(w: usize, h: usize, idx: &[u8]) -> Vec<u8> {
     let stride = w.div_ceil(2);
