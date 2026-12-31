@@ -1,0 +1,24 @@
+[package]
+name = "deckle-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.80"
+license.workspace = true
+description = "UniFFI bindings exposing deckle-core to Android (Kotlin/JNI), Swift, and foreign hosts"
+
+[lib]
+name = "deckle_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[dependencies]
+deckle-core = { path = "../deckle-core" }
+uniffi = "0.29"

@@ -635,3 +635,170 @@ fn v2_byte_tiles_survive_heavy_localized_bursts() {
         );
     }
 }
+
+#[test]
+fn encrypted_archive_round_trips_and_redacts_index() {
+    use deckle_core::bitmap::Scan;
+    use deckle_core::doc::{EncodeSession, PageScanOutcome, RecoverySession};
+    use deckle_core::index::{self, IndexOptions};
+
+    let c = cfg(254, Ecc::Q, 0.2);
+    let files = vec![
+        FileEntry {
+            name: "secrets/master.key".into(),
+            data: b"super-secret-key-material-2026\n".repeat(40),
+        },
+        FileEntry {
+            name: "secrets/notes.txt".into(),
+            data: b"recovery instructions for vault\n".repeat(30),
+        },
+    ];
+    let pass = "correct-horse-battery-staple-2026";
+    let session = EncodeSession::new(&c, &files, Some(pass)).expect("encode encrypted");
+    assert_eq!(
+        session.encryption,
+        deckle_core::descriptor::ENCRYPTION_AGE_SCRYPT
+    );
+
+    let idx = session.build_index(
+        &files,
+        2,
+        &IndexOptions {
+            title: Some("Vault Test".into()),
+            ..IndexOptions::default()
+        },
+    );
+    assert!(idx.redacted, "encrypted archive must redact filenames");
+    assert!(
+        idx.files.is_empty(),
+        "redacted index must omit file entries"
+    );
+    assert_eq!(idx.file_count, 2);
+    assert_eq!(idx.encryption, "age-scrypt");
+
+    let rendered_idx = index::render(&session.plan.geo, &idx, "0.1.0");
+    assert!(!rendered_idx.sheets.is_empty());
+
+    let mut rec_session = RecoverySession::new();
+    // Feed Index Sheet first and ensure RecoverySession recognizes it cleanly.
+    let idx_outcome = rec_session
+        .add_scan(&Scan::grey(rendered_idx.sheets[0].clone()))
+        .expect("index sheet recognized");
+    assert!(matches!(
+        idx_outcome,
+        PageScanOutcome::IndexLoaded { redacted: true, .. }
+    ));
+
+    // Feed all data sheets.
+    for pi in 0..session.page_count() {
+        let p = session.encode_page(pi);
+        let scan = p.render(&session.plan.geo);
+        let out = rec_session.add_scan(&scan).expect("data sheet decode");
+        assert!(matches!(out, PageScanOutcome::DataPage { .. }));
+    }
+    assert!(rec_session.can_reconstruct());
+    assert!(rec_session.status().encrypted);
+
+    // Missing or wrong passphrase must fail cleanly.
+    assert!(rec_session.finish(None).is_err());
+    assert!(rec_session.finish(Some("wrong-passphrase")).is_err());
+
+    // Correct passphrase restores exact files and nested relative paths.
+    let rec = rec_session.finish(Some(pass)).expect("decrypt and recover");
+    assert!(rec.hash_ok);
+    assert_eq!(rec.files.len(), 2);
+    assert_eq!(rec.files[0].name, "secrets/master.key");
+    assert_eq!(rec.files[0].data, files[0].data);
+    assert_eq!(rec.files[1].name, "secrets/notes.txt");
+    assert_eq!(rec.files[1].data, files[1].data);
+}
+
+#[test]
+fn recovery_session_tracks_missing_pages_and_dedupes_rescans() {
+    use deckle_core::bitmap::Scan;
+    use deckle_core::doc::{EncodeSession, RecoverySession};
+
+    let c = cfg(254, Ecc::Q, 0.6);
+    let files = payload(28_000, 121);
+    let enc = EncodeSession::new(&c, &files, None).expect("encode");
+    let n = enc.page_count();
+    assert!(n >= 3, "expected multi-page archive, got {n}");
+
+    let mut rec_session = RecoverySession::new();
+    // Scan page 0 degraded first, then rescan page 0 clean; best margin must win.
+    let p0 = enc.encode_page(0).render(&enc.plan.geo).structure;
+    let dirty_p0 = apply(
+        &p0,
+        &Degradation::parse("blur=0.3,noise=20").unwrap(),
+        enc.plan.geo.cell_dots as f64,
+    );
+    rec_session
+        .add_scan(&Scan::grey(dirty_p0))
+        .expect("dirty p0");
+    let margin_after_dirty = rec_session.status().worst_margin;
+    rec_session
+        .add_scan(&Scan::grey(p0))
+        .expect("clean rescan p0");
+    let margin_after_clean = rec_session.status().worst_margin;
+    assert!(
+        margin_after_clean <= margin_after_dirty,
+        "clean rescan should not worsen margin ({margin_after_clean} vs {margin_after_dirty})"
+    );
+    assert!(!rec_session.can_reconstruct());
+
+    // Add remaining sheets except sheet 1 (testing sheet-loss parity via RecoverySession).
+    for pi in 2..n {
+        let scan = enc.encode_page(pi).render(&enc.plan.geo);
+        rec_session.add_scan(&scan).expect("scan");
+    }
+    let st = rec_session.status();
+    assert_eq!(st.pages_missing, vec![2]);
+    assert!(st.can_reconstruct, "parity should allow skipping sheet 2");
+
+    let rec = rec_session
+        .finish(None)
+        .expect("reconstruct with 1 missing sheet");
+    assert!(rec.hash_ok);
+    assert_eq!(rec.files[0].data, files[0].data);
+}
+
+#[test]
+fn streaming_pdf_writer_emits_valid_xref_and_page_count() {
+    use deckle_core::doc::EncodeSession;
+    use deckle_core::pdf::{Page, PdfWriter};
+
+    let c = cfg(254, Ecc::Q, 0.2);
+    let files = payload(10_000, 133);
+    let enc = EncodeSession::new(&c, &files, None).expect("encode");
+    let geo = &enc.plan.geo;
+
+    let tmp =
+        std::env::temp_dir().join(format!("deckle_stream_pdf_test_{}.pdf", std::process::id()));
+    let mut writer = PdfWriter::create(&tmp, geo.page_w_mm, geo.page_h_mm).expect("create pdf");
+    for pi in 0..enc.page_count() {
+        let p = enc.encode_page(pi);
+        let (scan, _) = p.render_masked(geo);
+        writer.push_page(&Page::Mono(scan.structure)).expect("push");
+    }
+    let written_pages = writer.finish().expect("finish pdf");
+    assert_eq!(written_pages, enc.page_count());
+
+    let bytes = std::fs::read(&tmp).expect("read pdf");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(bytes.starts_with(b"%PDF-1.4\n"));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains(&format!("/Count {}", enc.page_count())));
+    assert!(text.contains("xref\n"));
+    assert!(text.contains("%%EOF\n"));
+    // Verify startxref actually points at "xref\n".
+    let startxref_pos = text.rfind("startxref\n").expect("startxref");
+    let rest = &text[startxref_pos + "startxref\n".len()..];
+    let xref_off: usize = rest
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("numeric startxref");
+    assert_eq!(&bytes[xref_off..xref_off + 5], b"xref\n");
+}

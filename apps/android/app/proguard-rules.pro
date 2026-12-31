@@ -1,0 +1,5 @@
+-keep class uniffi.deckle_ffi.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.Library { *; }
+-keep class * implements com.sun.jna.Structure$ByValue { *; }
+-keep class * implements com.sun.jna.Structure$ByReference { *; }

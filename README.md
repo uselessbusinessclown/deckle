@@ -1,37 +1,40 @@
 # Deckle
 
-**Back up 61 kB to 246 kB net per sheet of A4 or Letter — two or three times that with
+**Back up 66 kB to 265 kB net per sheet of A4 or Letter — two or three times that with
 colour ink. Highly configurable, very robust backup to paper.**
 
 Deckle encodes files into print-ready pages of dense black cells and reads them back from
-a flatbed scan. Every archive ends with a bootstrap page carrying the format, the
+a flatbed scan or phone camera. Large multi-page jobs include a human- and machine-readable
+**Index Sheet**, and every archive ends with a **bootstrap page** carrying the format, the
 procedure and a reference decoder as ordinary QR codes, so the paper can be read back
-**without Deckle** — with a QR reader and a Python interpreter, and nothing else
-installed.
+**without Deckle** — with a QR reader and a Python interpreter, and nothing else installed.
 
 ## How much fits on a sheet
 
-**These are net figures** — what your file actually gets. Reed–Solomon error correction,
-the per-block index and CRC, the corner markers, the sync lattice and (in colour) the
-calibration patches have all already been paid for. Nothing further is deducted.
+**These are net figures** (format v2 `0x0200`/`0x0210`, ECC Q) — what your file actually gets.
+Reed–Solomon error correction, the per-block CRC, the corner markers, the sync lattice and
+(in colour) the calibration patches have all already been paid for. Nothing further is deducted.
 
 | Cell size | A4 black | A4 `cm` | A4 `cmy` | Letter black | Letter `cm` | Letter `cmy` |
 |---|---|---|---|---|---|---|
-| 254 µm — conservative | **61 kB** | 121 kB | 182 kB | 59 kB | 117 kB | 176 kB |
-| 212 µm | 88 kB | 176 kB | 264 kB | 85 kB | 169 kB | 254 kB |
-| 169 µm — balanced | **139 kB** | 277 kB | 416 kB | 133 kB | 265 kB | 397 kB |
-| 127 µm — aggressive | **246 kB** | 492 kB | 737 kB | 236 kB | 472 kB | 708 kB |
+| 254 µm — conservative | **66 kB** | 131 kB | 196 kB | 63 kB | 125 kB | 188 kB |
+| 212 µm | 95 kB | 189 kB | 283 kB | 91 kB | 181 kB | 272 kB |
+| 169 µm — balanced | **149 kB** | 296 kB | 444 kB | 142 kB | 283 kB | 424 kB |
+| 127 µm — aggressive | **265 kB** | 525 kB | 788 kB | 253 kB | 504 kB | 756 kB |
 
 Two things move the real number, both in your favour or your control:
 
-- **Compression comes first**, so text and configuration files usually need far fewer
-  sheets than the table implies. `deckle estimate` measures it on your actual input.
+- **Compression comes first (`--compression auto`)**, selecting the smallest of LZMA,
+  Deflate, or stored — text and configuration files typically need far fewer sheets than
+  the table implies. `deckle estimate` measures it on your actual input.
 - **Cross-block parity adds sheets**, it does not shrink these figures. At the default
-  20% that is one extra sheet in six, and it is what lets a whole sheet be destroyed.
+  20% that is one extra sheet in six, and unused slack on the final sheet is automatically
+  converted into extra parity protection.
 
 Start at 254 µm. It works on ordinary hardware and it is the default. The denser tiers
-need a round trip on your own printer and scanner first — no hardware measurement has
-been made yet, and `deckle simulate` cannot tell you what your printer's dot gain is.
+need a round trip on your own printer and scanner first — only 254 µm phone-photo hardware
+tests have been run so far ([PROTOTYPE.md](docs/PROTOTYPE.md) §4.16–4.17), and
+`deckle simulate` cannot tell you what your printer's dot gain is.
 
 ### Three ink modes
 
@@ -62,31 +65,39 @@ black.
 Every knob has a safe default, and changing nothing gives a safe result.
 
 ```
---paper A4 | Letter | Legal | A3 | WxH    --cell 254        cell size in µm
---margin 12.7                             --dpi 600         render resolution
---ecc L | M | Q | H                       --parity 0.20     cross-block parity
---ink k | cm | cmy                        --no-bootstrap    omit the documentation
---format png | pdf | both                 --landscape
+--paper A4 | Letter | Legal | A3 | WxH    --cell 254               cell size in µm
+--margin 12.7                             --dpi 600                render resolution
+--ecc L | M | Q | H                       --parity 0.20            cross-block parity
+--compression auto | deflate | lzma | none                         (default auto)
+--ink k | cm | cmy                        --format-version 1 | 2   (default 2)
+--index auto | always | never             --title NAME             index sheet metadata
+--passphrase-env VAR / --encrypt          --redact-index           age encryption
+--no-bootstrap                            --format png | pdf | both
+--landscape
 ```
+
+Both `deckle decode` and `reference/dkl_ref.py` automatically decode both format v2
+(`0x0200`/`0x0210`) and legacy format v1 (`0x0100`/`0x0110`) pages with no flags.
 
 ## Robust
 
-Every figure below is the largest value at which the archive still round-trips
-byte-identically. A4 at 254 µm, ECC Q. Blur and dot gain are in cell widths, so they mean
-the same thing at any density.
+Every figure below is verified by the software degradation harness (ECC Q, 254 µm; blur
+and dot gain are in cell widths, so they mean the same thing at any density). 2D
+cell-grid equalization, GMD + Chase-II soft decoding, and v2 `2×4` byte-tile interleaving
+push optical and localized-burst resilience well past raw Sauvola decoding:
 
 | | black | `cm` | `cmy` |
 |---|---|---|---|
-| Gaussian blur | 0.45 cells | 0.30 cells | 0.30 cells |
+| Gaussian blur | 0.55 cells | 0.40 cells | 0.40 cells |
 | Additive noise | 40 grey levels | 40 | 40 |
-| Dot gain / erosion | 0.3 / 0.4 cells | — | — |
-| Illumination gradient | 60% | 60% | 60% |
-| Fold lines | 32 | 8 | 8 |
+| Dot gain / erosion | 0.35 / 0.40 cells | — | — |
+| Illumination gradient | 80% | 60% | 60% |
+| Fold lines | 24+ | 8 | 8 |
 | Speckle | 2000 blobs | 2000 | 2000 |
 | Stain | 40% of page width | — | — |
 | Missing full-width strip | 10% of page height | — | — |
 | Rotation, mirroring | any angle, either handedness | same | same |
-| Page warp (curl, lens distortion) | 7.5 cells, measured on a real photo | — | — |
+| Page warp (curl, lens distortion) | 7.5 cells, measured on a real photo | per-channel RGB warp | per-channel RGB warp |
 | A whole sheet destroyed | yes, at sufficient parity | same | same |
 | Ink crosstalk (non-ideal inks) | — | 0.6 | 0.4 |
 | Per-plane misregistration | — | 0.6 cells | 0.6 cells |
@@ -107,7 +118,7 @@ no controller firmware to become unobtainable. Microfiche is denser and proven, 
 creating and reading it needs specialised equipment. Deckle's bet is that the whole
 recovery stack should be things anyone can buy, switch off and put in a drawer — **a
 flatbed scanner, a phone with a QR app, and Python** — and that the decoder should travel
-with the data, printed on the last sheet.
+with the data, printed on the last two sheets.
 
 The trade is capacity. Tens to low hundreds of kilobytes per sheet: not a file server,
 but enough for the password vault, the keys, the radio plan, the pump setpoints and the
@@ -116,24 +127,28 @@ deeds. Photos and disk images belong on offline drives; paper holds the root of 
 Two situations, and they want different settings:
 
 - **[Long-term archival](docs/USE-CASE-ARCHIVAL.md)** — the machines are gone, unpowered
-  or unreadable. Black toner, enough parity to lose a whole sheet, and a bootstrap page so
-  the paper outlives the software.
+  or unreadable. Black toner, enough parity to lose a whole sheet, an index sheet, and a
+  2-sheet bootstrap page so the paper outlives the software.
 - **[Carrying data through a device inspection](docs/USE-CASE-TRANSPORT.md)** — the
   machine can be examined, imaged or kept, and the material still has to arrive. Colour
   for the capacity, because inks fading over decades does not matter to something that
   lives a week. Opaque, not hidden — and the encryption is doing all the work.
 
 **[docs/USE-CASES.md](docs/USE-CASES.md)** is the shared reference: what to put on paper,
-sizing, settings, storage, and the limits — including the one that matters most:
-**Deckle does not encrypt anything yet, so encrypt before you print.**
+sizing, settings, storage, and limits.
 
 ## Using it
 
 ```bash
 cargo build --release
-./target/release/deckle estimate report.pdf --cell 169 --parity 0.3
-./target/release/deckle encode   report.pdf --out pages --parity 0.6
-./target/release/deckle decode   pages/page-*.png --out recovered
+./target/release/deckle estimate ./vault --cell 169 --parity 0.3
+./target/release/deckle encode   ./vault --out pages --parity 0.6 --title "Vault 2026"
+./target/release/deckle inspect  pages/index-001.png
+./target/release/deckle decode   pages/index-*.png pages/page-*.png --out recovered
+
+# Optional standard age passphrase encryption (auto-redacts Index Sheet filenames):
+DECKLE_PASS="your-passphrase" ./target/release/deckle encode ./vault \
+  --out encrypted-pages --passphrase-env DECKLE_PASS
 ```
 
 Or, from the paper alone, with nothing installed:
@@ -145,7 +160,8 @@ python3 dkl_ref.py scan-*.png -o recovered
 `deckle simulate FILE --degrade blur=0.3,folds=2,stain=0.1` runs the whole loop in memory
 against a damage model, which is how the numbers above were measured.
 
-Pure Rust, no `unsafe`, no platform-specific code. Builds and tested on macOS and Linux.
+Pure Rust, no `unsafe`, no C-sys dependencies in `deckle-core`. Builds and tested on
+Linux, macOS, and Windows.
 
 **An archive can be read back without Deckle**, and that has been demonstrated rather
 than asserted: the QR symbols on the bootstrap page were read with Apple Vision, which
@@ -156,43 +172,36 @@ an independent QR decoder.
 
 ## Documentation
 
-- **[docs/PLAN.md](docs/PLAN.md)** — planning and architecture: format, decisions with
-  rationale, interfaces, capacity estimates, test matrix, risks, milestones. Read §0
-  first; it challenges the project's core density premise with arithmetic and defines the
-  Phase 0 go/no-go. §18 specifies **v1.1 "Chroma"**, an optional CMY colour mode that
-  roughly doubles capacity per sheet and is explicitly *not* rated for archival storage.
-- **[docs/PROTOTYPE.md](docs/PROTOTYPE.md)** — what the code does, how it deviates from
-  the plan, six findings that amend the plan, and what it measurably survives.
+- **[docs/FORMAT.md](docs/FORMAT.md)** — normative bit-level specification for v1/v2
+  pages, `DKL1` stream, `DKLP` descriptor, `DKLI1` Index Sheet, and `DKLB` partial recovery.
+- **[docs/PLAN.md](docs/PLAN.md)** — original planning and architecture: decisions with
+  rationale, interfaces, capacity estimates, test matrix, risks, and §18 ("Chroma").
+- **[docs/PROTOTYPE.md](docs/PROTOTYPE.md)** — engineering findings, hardware tests,
+  and measured survival limits.
 
 ## Layout
 
 ```
-crates/deckle-core/   layout engine, encoder, decoder, FEC, bootstrap page, harness
+crates/deckle-core/   layout engine, v1/v2 encoder & decoder, FEC, index, bootstrap, crypto
 crates/deckle-cli/    the deckle binary
+crates/deckle-queue/  persistent mass print queue & native macOS/Windows print spooler backends
+crates/deckle-ffi/    UniFFI bindings for Android Kotlin/JNI & native apps
+apps/desktop/         macOS & Windows Tauri v2 desktop app (mass print queue, scan & recover)
+apps/android/         Android Kotlin + Jetpack Compose + CameraX offline app (APK)
 reference/            dkl_ref.py and dkl_fec.py - printed on every bootstrap page
-docs/                 plan and prototype notes
+docs/                 format specification, architecture plan, use cases, prototype notes
 ```
 
 ## Roadmap
 
-- **Desktop apps for Windows, Linux and macOS.** The CLI is the engine; most people
-  should never have to see it. A small app to drag a file in, choose a profile, see the
-  sheet count, and print — and on the other side, scan and restore. The plan (§9.11)
-  originally assumed a macOS-only SwiftUI app; targeting all three platforms reopens that
-  choice in favour of a portable toolkit, and that decision is not yet made.
-- **Phase 0 on real hardware** — printing the density ladder and measuring what a real
-  printer and scanner can actually resolve. This is the largest unretired risk in the
-  project: every capacity figure above comes from a software loop.
-- **`docs/FORMAT.md`**, and then the real test of it: someone who did not write the
-  encoder reimplementing the decoder from the specification alone.
-- **QR as a first-class symbology**, for phone cameras and payloads small enough that a
-  scanner is overkill.
-- **Encryption**, so sensitive material does not have to be encrypted separately first.
+- **Phase 0 on real hardware** — full printer/scanner density ladder measurements across
+  B&W laser, colour laser, pigment inkjet, and commodity flatbeds/phones.
+- **QR as a first-class bulk symbology** for tiny payloads and low-light camera capture.
+- **Store & F-Droid distribution** for signed macOS `.dmg`, Windows `.msi`, and Android `.apk`.
 
 **Contributions are very welcome** — especially Phase 0 measurements from real printers
-and scanners, which need hardware rather than cleverness, and app work on any of the
-three platforms. Open an issue or a pull request. The format, the plan and every measured
-number are in `docs/`, and `cargo test` runs the whole software loop in under ten seconds.
+and scanners. Open an issue or a pull request. The format, the plan and every measured
+number are in `docs/`, and `cargo test` runs the whole software loop cleanly.
 
 ## Licence
 

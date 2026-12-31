@@ -50,13 +50,14 @@ deducted. Cross-block parity adds *sheets* rather than reducing these figures.
 
 | Cell size | A4 black | A4 `cm` | A4 `cmy` | Letter black | Letter `cm` | Letter `cmy` |
 |---|---|---|---|---|---|---|
-| 254 µm | 61 kB | 121 kB | 182 kB | 59 kB | 117 kB | 176 kB |
-| 212 µm | 88 kB | 176 kB | 264 kB | 85 kB | 169 kB | 254 kB |
-| 169 µm | 139 kB | 277 kB | 416 kB | 133 kB | 265 kB | 397 kB |
-| 127 µm | 246 kB | 492 kB | 737 kB | 236 kB | 472 kB | 708 kB |
+| 254 µm | 66 kB | 131 kB | 196 kB | 63 kB | 125 kB | 188 kB |
+| 212 µm | 95 kB | 189 kB | 283 kB | 91 kB | 181 kB | 272 kB |
+| 169 µm | 149 kB | 296 kB | 444 kB | 142 kB | 283 kB | 424 kB |
+| 127 µm | 265 kB | 525 kB | 788 kB | 253 kB | 504 kB | 756 kB |
 
-Compression runs first, so text and configuration usually need fewer sheets than this
-implies. Encrypted payloads are incompressible, so for those the table is exact. Run
+Compression runs first (`--compression auto`, selecting the smallest of LZMA, Deflate,
+or stored), so text and configuration usually need fewer sheets than this implies.
+Encrypted payloads are incompressible, so for those the table is exact. Run
 `deckle estimate` on the real files: it is the layout engine in dry-run mode, not a
 formula that can drift from it.
 

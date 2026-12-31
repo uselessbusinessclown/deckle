@@ -300,6 +300,66 @@ pub fn render(geo: &PageGeometry, cells: &[bool], strip: &[bool]) -> Gray {
     img
 }
 
+/// Format the single-line human-readable micro-footer printed in the bottom
+/// margin of every data sheet (zero loss of data cell area).
+pub fn format_page_footer(desc: &Descriptor, title: Option<&str>) -> String {
+    let ver = if desc.is_v2() { "v2" } else { "v1" };
+    let doc_pre = crate::sha256::hex(&desc.doc_uuid[..4]);
+    let sha_pre = crate::sha256::hex(&desc.plain_sha256_pre[..4]);
+    let ecc = desc
+        .ecc()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "?".into());
+    let ink_tag = match desc.ink() {
+        Some(InkPlanes::K) => "K",
+        Some(InkPlanes::Cm) => "COLOUR (CM) - NOT FOR LONG-TERM ARCHIVE",
+        Some(InkPlanes::Cmy) => "COLOUR (CMY) - NOT FOR LONG-TERM ARCHIVE",
+        None => "?",
+    };
+    let enc_tag = if desc.encryption != 0 { " | ENC" } else { "" };
+    let mut line = format!(
+        "DECKLE {ver} | DOC {doc_pre} | SHEET {}/{} | {}um ECC-{ecc} {ink_tag}{enc_tag} | SHA:{sha_pre}",
+        desc.page_index + 1,
+        desc.page_count,
+        desc.cell_um
+    );
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        let short: String = t.chars().take(28).collect();
+        line.push_str(" | ");
+        line.push_str(&short);
+    }
+    line
+}
+
+/// Paint the human-readable black micro-footer in the bottom margin below the
+/// cell grid, leaving a >= 3.5 mm white clearance below the bottom fiducials.
+pub fn draw_page_footer(
+    img: &mut Gray,
+    geo: &PageGeometry,
+    desc: &Descriptor,
+    title: Option<&str>,
+) {
+    let dpi = geo.render_dpi as f64;
+    let mm2px = |mm: f64| (mm * dpi / 25.4).round() as usize;
+    let grid_bottom_mm = geo.grid_y_mm + geo.rows as f64 * geo.cell_mm;
+    let footer_y_mm = grid_bottom_mm + 4.0;
+    let scale = ((dpi / 120.0).round() as usize).max(1);
+    let text_h = crate::font::H * scale;
+    let fy = mm2px(footer_y_mm);
+    if fy + text_h + mm2px(1.0) > img.h {
+        return;
+    }
+    let gx = mm2px(geo.grid_x_mm);
+    let max_w = mm2px(geo.cols as f64 * geo.cell_mm);
+    let mut text = format_page_footer(desc, title);
+    let char_px = (crate::font::W + 1) * scale;
+    let max_chars = (max_w / char_px.max(1)).max(1);
+    if text.chars().count() > max_chars {
+        text = text.chars().take(max_chars).collect();
+    }
+    crate::font::draw(img, gx, fy, scale, &text);
+}
+
 // ---------------------------------------------------------------- decoding
 
 #[derive(Debug)]
@@ -467,107 +527,12 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
     let marks = sync_marks_ink(cols, rows, f, unit, ink);
     let nx = cols.div_ceil(SYNC_PERIOD);
     let ny = rows.div_ceil(SYNC_PERIOD);
-    let mut disp: Vec<Option<(f64, f64)>> = vec![None; nx * ny];
     let mut node_at: Vec<Option<(usize, usize)>> = vec![None; nx * ny];
     for &(bx, by) in &marks {
         node_at[(by / SYNC_PERIOD) * nx + bx / SYNC_PERIOD] = Some((bx, by));
     }
     let predict = |bx: usize, by: usize| h_uv2img.apply(cell_uv((bx + 2) as f64, (by + 2) as f64));
-
-    // Seed from the nodes nearest each corner, where the homography is exact.
-    let mut queue: std::collections::VecDeque<usize> = Default::default();
-    for &(gx, gy) in &[(0usize, 0usize), (nx - 1, 0), (0, ny - 1), (nx - 1, ny - 1)] {
-        // Walk inward until a node exists there (the corners are reserved).
-        for r in 0..6 {
-            let mut done = false;
-            for dy in 0..=r {
-                for dx in 0..=r {
-                    let (ix, iy) = (
-                        if gx == 0 {
-                            gx + dx
-                        } else {
-                            gx.saturating_sub(dx)
-                        },
-                        if gy == 0 {
-                            gy + dy
-                        } else {
-                            gy.saturating_sub(dy)
-                        },
-                    );
-                    let i = iy * nx + ix;
-                    if disp[i].is_some() {
-                        continue;
-                    }
-                    if let Some((bx, by)) = node_at[i] {
-                        let p0 = predict(bx, by);
-                        if let Some(q) =
-                            locate_sync(img, &integral, p0, cell_px, cell_px * 2.5, white)
-                        {
-                            disp[i] = Some((q.x - p0.x, q.y - p0.y));
-                            queue.push_back(i);
-                            done = true;
-                        }
-                    }
-                }
-            }
-            if done {
-                break;
-            }
-        }
-    }
-
-    while let Some(i) = queue.pop_front() {
-        let (gx, gy) = (i % nx, i / nx);
-        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
-            let (jx, jy) = (gx as i32 + dx, gy as i32 + dy);
-            if jx < 0 || jy < 0 || jx >= nx as i32 || jy >= ny as i32 {
-                continue;
-            }
-            let j = jy as usize * nx + jx as usize;
-            if disp[j].is_some() {
-                continue;
-            }
-            let Some((bx, by)) = node_at[j] else { continue };
-            // Predict by extrapolating along the direction of travel, not by
-            // averaging neighbours. The warp has a slope - up to a cell and a
-            // half per step across this page - and a prediction that ignores it
-            // falls behind, loses lock, and takes the whole downstream region
-            // with it. Two points back give the gradient; one gives only a
-            // guess that is always late.
-            let Some(d_here) = disp[i] else { continue };
-            let (px2, py2) = (jx - 2 * dx, jy - 2 * dy);
-            let guess = if px2 >= 0
-                && py2 >= 0
-                && px2 < nx as i32
-                && py2 < ny as i32
-                && disp[py2 as usize * nx + px2 as usize].is_some()
-            {
-                let d_prev = disp[py2 as usize * nx + px2 as usize].unwrap();
-                // Bounded extrapolation. Unbounded, a bad lock feeds the next
-                // prediction and the field runs away - it reached four hundred
-                // cells before this clamp.
-                let lim = cell_px * 2.0;
-                (
-                    d_here.0 + (d_here.0 - d_prev.0).clamp(-lim, lim),
-                    d_here.1 + (d_here.1 - d_prev.1).clamp(-lim, lim),
-                )
-            } else {
-                d_here
-            };
-            let p0 = predict(bx, by);
-            let from = Point::new(p0.x + guess.0, p0.y + guess.1);
-            if let Some(q) = locate_sync(img, &integral, from, cell_px, cell_px * 2.2, white) {
-                let d = (q.x - p0.x, q.y - p0.y);
-                // The field is smooth, so a step of more than a couple of cells
-                // between adjacent marks is a mislock, not a measurement.
-                let step = ((d.0 - d_here.0).powi(2) + (d.1 - d_here.1).powi(2)).sqrt();
-                if step < cell_px * 3.0 {
-                    disp[j] = Some(d);
-                    queue.push_back(j);
-                }
-            }
-        }
-    }
+    let disp = track_sync_field(img, &integral, &node_at, nx, ny, &predict, cell_px, white);
 
     let resid_n = disp.iter().filter(|d| d.is_some()).count();
     let resid_sum: f64 = disp
@@ -581,33 +546,7 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
     } else {
         0.0
     };
-    let lookup = |cx: f64, cy: f64| -> (f64, f64) {
-        // Sync mark `(bx, by)` is centred at `(bx + 2, by + 2)` in cell space.
-        let gx = ((cx - 2.0) / SYNC_PERIOD as f64).clamp(0.0, (nx - 1) as f64);
-        let gy = ((cy - 2.0) / SYNC_PERIOD as f64).clamp(0.0, (ny - 1) as f64);
-        let (x0, y0) = (gx.floor() as usize, gy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(nx - 1), (y0 + 1).min(ny - 1));
-        let (fx, fy) = (gx - x0 as f64, gy - y0 as f64);
-        let mut acc = (0.0, 0.0);
-        let mut wsum = 0.0;
-        for (xi, yi, w) in [
-            (x0, y0, (1.0 - fx) * (1.0 - fy)),
-            (x1, y0, fx * (1.0 - fy)),
-            (x0, y1, (1.0 - fx) * fy),
-            (x1, y1, fx * fy),
-        ] {
-            if let Some(d) = disp[yi * nx + xi] {
-                acc.0 += d.0 * w;
-                acc.1 += d.1 * w;
-                wsum += w;
-            }
-        }
-        if wsum > 1e-6 {
-            (acc.0 / wsum, acc.1 / wsum)
-        } else {
-            (0.0, 0.0)
-        }
-    };
+    let lookup = |cx: f64, cy: f64| lookup_disp(&disp, nx, ny, cx, cy);
 
     let ver = desc.version().ok_or_else(|| {
         DecodeError::BadDescriptor(format!("unknown format 0x{:04X}", desc.format_version))
@@ -932,6 +871,28 @@ fn decode_oriented(scan: &Scan, mirrored: bool) -> Result<PageDecode, DecodeErro
                     &mut decoded,
                     &mut order,
                 );
+                // Pass 3: per-channel R/G/B sync-mark warp tracking for camera
+                // lateral chromatic aberration (PROTOTYPE.md 4.17). Only runs
+                // if Pass 1 + Pass 2 still leave erased or high-margin blocks.
+                let needs_ca = decoded.iter().enumerate().any(|(i, d)| {
+                    let active = slot_meta.as_ref().map_or(true, |m| m[i].is_some());
+                    active && d.as_ref().map_or(true, |b| b.margin > 0.40)
+                });
+                if needs_ca {
+                    chromatic_rgb_warp_pass(
+                        rgb,
+                        &eq_ctx,
+                        &h_uv2img,
+                        &cell_uv,
+                        &node_at,
+                        nx,
+                        ny,
+                        &disp,
+                        cell_px,
+                        &mut decoded,
+                        &mut order,
+                    );
+                }
             }
         }
     }
@@ -1654,6 +1615,18 @@ fn equalize_colour_pass(
         return;
     }
 
+    merge_colour_reflectance(ctx, cal, &deconv_rgb, &payload_mask, decoded, order);
+}
+
+fn merge_colour_reflectance(
+    ctx: &EqDecodeCtx<'_>,
+    cal: &colour::Calibration,
+    grid_rgb: &[[f32; 3]],
+    payload_mask: &[bool],
+    decoded: &mut [Option<BlockDecode>],
+    order: &mut Vec<usize>,
+) {
+    let (cols, rows, planes) = (ctx.cols, ctx.rows, ctx.ink.count());
     let n = decoded.len();
     let mut cws = vec![vec![0u8; RS_N]; n];
     let mut conf = vec![vec![f32::MAX; RS_N]; n];
@@ -1673,7 +1646,7 @@ fn equalize_colour_pass(
                         if !payload_mask[row + x] {
                             continue;
                         }
-                        let r = deconv_rgb[row + x];
+                        let r = grid_rgb[row + x];
                         let (bits, strengths) = cal.decide([r[0] as f64, r[1] as f64, r[2] as f64]);
                         for p in 0..planes {
                             let off = colour::plane_offset_pub(ctx.seed, bi_idx, p, band.cells);
@@ -1724,7 +1697,7 @@ fn equalize_colour_pass(
                                 let row = (ty + dy) * cols;
                                 for dx in 0..TILE_W {
                                     let bit_k = dy * TILE_W + dx;
-                                    let r = deconv_rgb[row + tx + dx];
+                                    let r = grid_rgb[row + tx + dx];
                                     let (bits, strengths) =
                                         cal.decide([r[0] as f64, r[1] as f64, r[2] as f64]);
                                     for p in 0..planes {
@@ -1775,6 +1748,279 @@ fn equalize_colour_pass(
                 decoded[i] = Some(d);
             }
         }
+    }
+}
+
+/// Pass 3 for colour pages: track the K sync-mark grid independently in each
+/// active RGB channel so nonlinear camera lateral chromatic aberration (radial
+/// R/G/B magnification mismatch + lens distortion) is removed per channel, then
+/// refit residual printer ink-to-K registration and calibration patches.
+#[allow(clippy::too_many_arguments)]
+fn chromatic_rgb_warp_pass(
+    rgb: &crate::bitmap::Rgb,
+    ctx: &EqDecodeCtx<'_>,
+    h_uv2img: &Homography,
+    cell_uv: &dyn Fn(f64, f64) -> Point,
+    node_at: &[Option<(usize, usize)>],
+    nx: usize,
+    ny: usize,
+    lum_disp: &[Option<(f64, f64)>],
+    cell_px: f64,
+    decoded: &mut [Option<BlockDecode>],
+    order: &mut Vec<usize>,
+) {
+    let (cols, rows, planes) = (ctx.cols, ctx.rows, ctx.ink.count());
+    let lum_tracked = lum_disp.iter().filter(|d| d.is_some()).count();
+    let predict = |bx: usize, by: usize| h_uv2img.apply(cell_uv((bx + 2) as f64, (by + 2) as f64));
+
+    let mut ch_disps: Vec<Vec<Option<(f64, f64)>>> = Vec::with_capacity(planes);
+    let mut any_diverged = false;
+    for p in 0..planes {
+        let ch = colour::PLANE_CHANNEL[p];
+        let mut px = Vec::with_capacity(rgb.w * rgb.h);
+        for y in 0..rgb.h {
+            for x in 0..rgb.w {
+                px.push(rgb.get(x, y)[ch]);
+            }
+        }
+        let ch_img = Gray {
+            w: rgb.w,
+            h: rgb.h,
+            px,
+        };
+        let ch_int = Integral::new(&ch_img);
+        let ch_white = white_level_from_hist(&histogram(&ch_img), ch_img.px.len());
+        let d = track_sync_field(
+            &ch_img, &ch_int, node_at, nx, ny, &predict, cell_px, ch_white,
+        );
+        let tracked = d.iter().filter(|x| x.is_some()).count();
+        if tracked >= (lum_tracked / 2).max(4) {
+            // Check whether this channel actually deviates from luminance sync.
+            let max_diff = d
+                .iter()
+                .zip(lum_disp.iter())
+                .filter_map(|(a, b)| Some(((*a)?, (*b)?)))
+                .map(|(a, b)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt())
+                .fold(0.0f64, f64::max);
+            if max_diff > cell_px * 0.08 {
+                any_diverged = true;
+            }
+            ch_disps.push(d);
+        } else {
+            ch_disps.push(lum_disp.to_vec());
+        }
+    }
+    if !any_diverged {
+        return;
+    }
+
+    let warped_ch = |plane: usize, cx: f64, cy: f64| -> Point {
+        let p0 = h_uv2img.apply(cell_uv(cx, cy));
+        let d = lookup_disp(&ch_disps[plane.min(planes - 1)], nx, ny, cx, cy);
+        Point::new(p0.x + d.0, p0.y + d.1)
+    };
+    let Some(pw_ch) = colour::plane_warp_per_plane(
+        rgb, &warped_ch, cols, rows, ctx.f, ctx.unit, planes, cell_px,
+    ) else {
+        return;
+    };
+    let white = colour::WhiteMap::new(rgb, (cell_px * 8.0).max(16.0) as usize);
+    let patches = cal_patches_for(cols, rows, ctx.f, ctx.unit, ctx.ink);
+    let pos_ch = |plane: usize, cx: f64, cy: f64| -> Point {
+        let base = warped_ch(plane, cx, cy);
+        let d = pw_ch.at(plane, cx, cy);
+        Point::new(base.x + d.0, base.y + d.1)
+    };
+    let Some(cal_ch) = colour::calibrate(rgb, planes, &patches, &pos_ch, white, cell_px) else {
+        return;
+    };
+
+    let mut payload_mask = vec![false; cols * rows];
+    let mut grid_rgb = vec![[1.0f32; 3]; cols * rows];
+    for y in 0..rows {
+        let row = y * cols;
+        for x in 0..cols {
+            let i = row + x;
+            payload_mask[i] = !is_reserved_ink(cols, rows, ctx.f, ctx.unit, ctx.ink, x, y);
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            let at: [Point; 3] = std::array::from_fn(|c| pos_ch(c.min(planes - 1), cx, cy));
+            let r = cal_ch.reflectance(rgb, &at, cell_px);
+            grid_rgb[i] = [r[0] as f32, r[1] as f32, r[2] as f32];
+        }
+    }
+
+    // First try direct per-channel-warped sampling.
+    merge_colour_reflectance(ctx, &cal_ch, &grid_rgb, &payload_mask, decoded, order);
+
+    // If blocks remain erased or marginal (e.g. chromatic aberration + lens blur),
+    // follow up with 3x3 blind colour deconvolution on the aligned reflectance grid.
+    let still_needs = decoded.iter().enumerate().any(|(i, d)| {
+        let active = ctx.slot_meta.map_or(true, |m| m[i].is_some());
+        active && d.as_ref().map_or(true, |b| b.margin > 0.40)
+    });
+    if still_needs {
+        let mut deconv_rgb = grid_rgb.clone();
+        let mut any_deconv = false;
+        for c in 0..planes {
+            let chan: Vec<f32> = grid_rgb.iter().map(|v| v[c]).collect();
+            let (alpha, mv) = blind_deconv_alpha(&chan, cols, rows, &payload_mask);
+            if alpha <= 0.0 {
+                continue;
+            }
+            any_deconv = true;
+            let a2 = alpha * alpha;
+            for y in 1..rows - 1 {
+                let row = y * cols;
+                for x in 1..cols - 1 {
+                    let i = row + x;
+                    let n4 = chan[i - cols] as f64
+                        + chan[i + cols] as f64
+                        + chan[i - 1] as f64
+                        + chan[i + 1] as f64
+                        - 4.0 * mv;
+                    let nd = chan[i - cols - 1] as f64
+                        + chan[i - cols + 1] as f64
+                        + chan[i + cols - 1] as f64
+                        + chan[i + cols + 1] as f64
+                        - 4.0 * mv;
+                    deconv_rgb[i][c] = (chan[i] as f64 - alpha * n4 + a2 * nd) as f32;
+                }
+            }
+        }
+        if any_deconv {
+            merge_colour_reflectance(ctx, &cal_ch, &deconv_rgb, &payload_mask, decoded, order);
+        }
+    }
+}
+
+/// Track the 2D sync-mark displacement field across a monochrome plane by
+/// region-growing inward from the four corners with bounded linear extrapolation.
+#[allow(clippy::too_many_arguments)]
+fn track_sync_field(
+    img: &Gray,
+    integral: &Integral,
+    node_at: &[Option<(usize, usize)>],
+    nx: usize,
+    ny: usize,
+    predict: &dyn Fn(usize, usize) -> Point,
+    cell_px: f64,
+    white: f64,
+) -> Vec<Option<(f64, f64)>> {
+    let mut disp: Vec<Option<(f64, f64)>> = vec![None; nx * ny];
+    let mut queue: std::collections::VecDeque<usize> = Default::default();
+    for &(gx, gy) in &[(0usize, 0usize), (nx - 1, 0), (0, ny - 1), (nx - 1, ny - 1)] {
+        for r in 0..6 {
+            let mut done = false;
+            for dy in 0..=r {
+                for dx in 0..=r {
+                    let (ix, iy) = (
+                        if gx == 0 {
+                            gx + dx
+                        } else {
+                            gx.saturating_sub(dx)
+                        },
+                        if gy == 0 {
+                            gy + dy
+                        } else {
+                            gy.saturating_sub(dy)
+                        },
+                    );
+                    if ix >= nx || iy >= ny {
+                        continue;
+                    }
+                    let i = iy * nx + ix;
+                    if disp[i].is_some() {
+                        continue;
+                    }
+                    if let Some((bx, by)) = node_at[i] {
+                        let p0 = predict(bx, by);
+                        if let Some(q) =
+                            locate_sync(img, integral, p0, cell_px, cell_px * 2.5, white)
+                        {
+                            disp[i] = Some((q.x - p0.x, q.y - p0.y));
+                            queue.push_back(i);
+                            done = true;
+                        }
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+        }
+    }
+
+    while let Some(i) = queue.pop_front() {
+        let (gx, gy) = (i % nx, i / nx);
+        for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let (jx, jy) = (gx as i32 + dx, gy as i32 + dy);
+            if jx < 0 || jy < 0 || jx >= nx as i32 || jy >= ny as i32 {
+                continue;
+            }
+            let j = jy as usize * nx + jx as usize;
+            if disp[j].is_some() {
+                continue;
+            }
+            let Some((bx, by)) = node_at[j] else { continue };
+            let Some(d_here) = disp[i] else { continue };
+            let (px2, py2) = (jx - 2 * dx, jy - 2 * dy);
+            let guess = if px2 >= 0
+                && py2 >= 0
+                && px2 < nx as i32
+                && py2 < ny as i32
+                && disp[py2 as usize * nx + px2 as usize].is_some()
+            {
+                let d_prev = disp[py2 as usize * nx + px2 as usize].unwrap();
+                let lim = cell_px * 2.0;
+                (
+                    d_here.0 + (d_here.0 - d_prev.0).clamp(-lim, lim),
+                    d_here.1 + (d_here.1 - d_prev.1).clamp(-lim, lim),
+                )
+            } else {
+                d_here
+            };
+            let p0 = predict(bx, by);
+            let from = Point::new(p0.x + guess.0, p0.y + guess.1);
+            if let Some(q) = locate_sync(img, integral, from, cell_px, cell_px * 2.2, white) {
+                let d = (q.x - p0.x, q.y - p0.y);
+                let step = ((d.0 - d_here.0).powi(2) + (d.1 - d_here.1).powi(2)).sqrt();
+                if step < cell_px * 3.0 {
+                    disp[j] = Some(d);
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    disp
+}
+
+/// Bilinear interpolation of a tracked sync-mark displacement field at cell
+/// coordinate `(cx, cy)`.
+#[inline]
+fn lookup_disp(disp: &[Option<(f64, f64)>], nx: usize, ny: usize, cx: f64, cy: f64) -> (f64, f64) {
+    let gx = ((cx - 2.0) / SYNC_PERIOD as f64).clamp(0.0, (nx - 1) as f64);
+    let gy = ((cy - 2.0) / SYNC_PERIOD as f64).clamp(0.0, (ny - 1) as f64);
+    let (x0, y0) = (gx.floor() as usize, gy.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(nx - 1), (y0 + 1).min(ny - 1));
+    let (fx, fy) = (gx - x0 as f64, gy - y0 as f64);
+    let mut acc = (0.0, 0.0);
+    let mut wsum = 0.0;
+    for (xi, yi, w) in [
+        (x0, y0, (1.0 - fx) * (1.0 - fy)),
+        (x1, y0, fx * (1.0 - fy)),
+        (x0, y1, (1.0 - fx) * fy),
+        (x1, y1, fx * fy),
+    ] {
+        if let Some(d) = disp[yi * nx + xi] {
+            acc.0 += d.0 * w;
+            acc.1 += d.1 * w;
+            wsum += w;
+        }
+    }
+    if wsum > 1e-6 {
+        (acc.0 / wsum, acc.1 / wsum)
+    } else {
+        (0.0, 0.0)
     }
 }
 

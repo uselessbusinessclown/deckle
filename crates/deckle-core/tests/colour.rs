@@ -375,3 +375,54 @@ fn colour_equalization_survives_heavier_blur_and_stain() {
         );
     }
 }
+
+#[test]
+fn colour_pass3_rgb_sync_warp_recovers_radial_chromatic_aberration() {
+    use deckle_core::bitmap::{Rgb, Scan};
+
+    let c = cfg(InkPlanes::Cmy, 0.2);
+    let files = payload(14_000, 91);
+    let enc = doc::encode(&c, &files).expect("encode");
+    let geo = &enc.plan.geo;
+
+    // Synthesize nonlinear cubic radial lateral chromatic aberration (phone wide
+    // lens): R expands radially (k = +0.014), G stays neutral (k = 0), B contracts
+    // radially (k = -0.014). At page edges that shifts R and B by > 1 cell relative
+    // to G nonlinearly, defeating a 4-corner bilinear PlaneWarp alone.
+    let warp_ca = |src: &Rgb| -> Rgb {
+        let (w, h) = (src.w, src.h);
+        let cx = w as f64 * 0.5;
+        let cy = h as f64 * 0.5;
+        let rmax = cx.hypot(cy).max(1.0);
+        let ks = [0.014f64, 0.0f64, -0.014f64];
+        let mut dst = Rgb::new(w, h, [255; 3]);
+        for y in 0..h {
+            let dy = (y as f64 - cy) / rmax;
+            for x in 0..w {
+                let dx = (x as f64 - cx) / rmax;
+                let r2 = dx * dx + dy * dy;
+                let mut px = [255u8; 3];
+                for ch in 0..3 {
+                    let s = 1.0 + ks[ch] * r2;
+                    let sx = cx + (x as f64 - cx) * s;
+                    let sy = cy + (y as f64 - cy) * s;
+                    px[ch] = src.sample(ch, sx, sy).round().clamp(0.0, 255.0) as u8;
+                }
+                dst.set(x, y, px);
+            }
+        }
+        dst
+    };
+
+    let mut decoded = Vec::new();
+    for p in &enc.pages {
+        let (clean, _) = p.render_masked(geo);
+        let aberrated = warp_ca(clean.rgb.as_ref().expect("colour page"));
+        let d = raster::decode_scan(&Scan::colour(aberrated))
+            .expect("Pass-3 RGB sync warp should decode chromatic aberration");
+        decoded.push(d);
+    }
+    let rec = doc::reassemble(decoded).expect("reassemble");
+    assert!(rec.hash_ok);
+    assert_eq!(rec.files[0].data, files[0].data);
+}
