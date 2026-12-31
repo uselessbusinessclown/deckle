@@ -219,3 +219,34 @@ fn printed_unpack_py_recovers_the_reference_programs() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a4_bootstrap_packs_into_two_sheets() {
+    let cfg = Config {
+        paper: Paper::parse("a4").unwrap(),
+        parity_ratio: 0.2,
+        ..Config::default()
+    };
+    let files = vec![FileEntry {
+        name: "payload.bin".into(),
+        data: vec![0xA5u8; 4096],
+    }];
+    let enc = doc::encode(&cfg, &files).unwrap();
+    let b = bootstrap::render(
+        &enc.plan.geo,
+        &enc.pages[0].descriptor,
+        enc.pages.len(),
+        &enc.plain_sha256,
+        "test",
+    );
+    assert!(
+        b.sheets.len() <= 2,
+        "A4 parity bootstrap should fit in at most 2 sheets, got {} ({} tiles)",
+        b.sheets.len(),
+        b.tiles.len()
+    );
+    for t in &b.tiles {
+        let text = read_qr(&crop(&b.sheets[t.sheet], t.x, t.y, t.px));
+        assert_eq!(text, t.text);
+    }
+}

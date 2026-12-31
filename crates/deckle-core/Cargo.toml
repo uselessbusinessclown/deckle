@@ -11,6 +11,8 @@ png = "0.18"
 # Nayuki's reference QR encoder, per PLAN.md fixed decision 10.
 qrcodegen = "1.8"
 flate2 = "1"
+# Pure-Rust LZMA encoder/decoder (MSRV 1.74); decoded by Python 3 stdlib `lzma`.
+lzma-rust2 = "0.2.2"
 
 [dev-dependencies]
 # An independent QR decoder, so the bootstrap page's central claim - that a

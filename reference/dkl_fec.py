@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dkl_fec.py - rebuild missing Deckle blocks from parity, format 0x0100.
+"""dkl_fec.py - rebuild missing Deckle blocks from parity, format 0x0100/0x0200.
 
 Only needed when pages are missing or damaged. If every page reads, dkl_ref.py
 alone recovers the archive and you can ignore this file.
@@ -17,7 +17,7 @@ whether they are data or parity. Standard library only.
 # Copyright (c) 2026 the Deckle authors. Free to copy, use and republish;
 # see the LICENSE file, or https://opensource.org/licenses/MIT
 
-import sys, os, zlib, struct, hashlib
+import sys, os, zlib, lzma, struct, hashlib
 
 GF_EXP = [0] * 512
 GF_LOG = [0] * 256
@@ -105,8 +105,12 @@ def parse_manifest(s):
     o += 2
     meta = []
     for _ in range(n):
+        if o + 2 > len(s):
+            return None
         nl = int.from_bytes(s[o:o + 2], 'little')
         o += 2
+        if o + nl + 40 > len(s):
+            return None
         name = s[o:o + nl].decode('utf-8', 'replace')
         o += nl
         size = int.from_bytes(s[o:o + 8], 'little')
@@ -116,11 +120,16 @@ def parse_manifest(s):
         meta.append((name, size, digest))
     out = []
     for name, size, digest in meta:
+        if o + size > len(s):
+            return None
         data = s[o:o + size]
         o += size
         if hashlib.sha256(data).digest() != digest:
-            sys.stderr.write("WARNING: '%s' failed its own hash\n" % name)
+            sys.stderr.write("ERROR: '%s' failed its own hash\n" % name)
+            return None
         out.append((name, data))
+    if o != len(s):
+        return None
     return out
 
 
@@ -181,13 +190,18 @@ def main(argv):
     payload = b''.join(data)[:payload_len]
     if comp == 1:
         payload = zlib.decompressobj(-15).decompress(payload)
+    elif comp == 3:
+        payload = lzma.decompress(payload)
     elif comp != 0:
         sys.stderr.write("unknown compression id %d\n" % comp)
         return 1
     ok = hashlib.sha256(payload).digest()[:8] == sha_pre
     files = parse_manifest(payload)
     if files is None:
-        sys.stderr.write("the rebuilt stream is not a Deckle manifest\n")
+        sys.stderr.write("the rebuilt stream is not a valid Deckle manifest\n")
+        return 1
+    sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
+    if not ok:
         return 1
     os.makedirs(outdir, exist_ok=True)
     for name, blob in files:
@@ -199,8 +213,7 @@ def main(argv):
         with open(p, 'wb') as fh:
             fh.write(blob)
         sys.stderr.write("wrote %s (%d bytes)\n" % (p, len(blob)))
-    sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
-    return 0 if ok else 1
+    return 0
 
 
 if __name__ == '__main__':

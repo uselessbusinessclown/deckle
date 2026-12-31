@@ -259,7 +259,7 @@ fn structure_stays_black_on_a_colour_page() {
     // And the page must still locate and identify itself.
     let d = raster::decode_scan(&enc.pages[0].render(geo)).unwrap();
     assert_eq!(d.descriptor.ink_planes, 0b111);
-    assert_eq!(d.descriptor.format_version, 0x0110);
+    assert_eq!(d.descriptor.format_version, 0x0210);
     assert_eq!(d.dead_planes, Some([false; 3]));
     let reg = d
         .plane_registration
@@ -298,9 +298,80 @@ fn a_faded_plane_is_reported_before_it_becomes_loss() {
 fn black_and_colour_pages_do_not_decode_as_each_other() {
     let mono = doc::encode(&cfg(InkPlanes::K, 0.2), &payload(4_000, 7)).unwrap();
     let col = doc::encode(&cfg(InkPlanes::Cmy, 0.2), &payload(4_000, 7)).unwrap();
-    assert_eq!(mono.pages[0].descriptor.format_version, 0x0100);
-    assert_eq!(col.pages[0].descriptor.format_version, 0x0110);
+    assert_eq!(mono.pages[0].descriptor.format_version, 0x0200);
+    assert_eq!(col.pages[0].descriptor.format_version, 0x0210);
     // A colour page rendered to greyscale is not a mono page.
     let flat = col.pages[0].render(&col.plan.geo).structure;
     assert!(raster::decode_page(&flat).is_err());
+}
+
+#[test]
+fn v1_colour_and_mono_pages_still_decode() {
+    use deckle_core::layout::FormatVersion;
+    for (ink, expect_ver) in [(InkPlanes::K, 0x0100u16), (InkPlanes::Cmy, 0x0110u16)] {
+        let mut c = cfg(ink, 0.2);
+        c.format_version = FormatVersion::V1;
+        let files = payload(12_000, expect_ver as u64);
+        let enc = doc::encode(&c, &files).unwrap();
+        assert_eq!(enc.pages[0].descriptor.format_version, expect_ver);
+        assert_eq!(round_trip(&c, &files, &Degradation::default()), "");
+        assert_eq!(
+            round_trip(
+                &c,
+                &files,
+                &Degradation::parse("blur=0.25,noise=12").unwrap()
+            ),
+            ""
+        );
+    }
+}
+
+#[test]
+fn cyan_magenta_is_strictly_immune_to_crosstalk_plus_blue_noise() {
+    // Regression test: previously --ink cm included the inactive blue channel
+    // in calibration distance, so crosstalk + blue noise leaked errors into C/M.
+    let c = cfg(InkPlanes::Cm, 0.2);
+    let files = payload(10_000, 77);
+    let enc = doc::encode(&c, &files).unwrap();
+    let geo = &enc.plan.geo;
+    let (clean, black) = enc.pages[0].render_masked(geo);
+
+    let d_xtalk = Degradation::parse("crosstalk=0.55").unwrap();
+    let d_both = Degradation::parse("crosstalk=0.55,bluenoise=120").unwrap();
+    let dec_xtalk = raster::decode_scan(&apply_scan_masked(
+        &clean,
+        black.as_ref(),
+        &d_xtalk,
+        geo.cell_dots as f64,
+    ))
+    .expect("crosstalk-only decode");
+    let dec_both = raster::decode_scan(&apply_scan_masked(
+        &clean,
+        black.as_ref(),
+        &d_both,
+        geo.cell_dots as f64,
+    ))
+    .expect("crosstalk+bluenoise decode");
+
+    assert_eq!(dec_both.erased, dec_xtalk.erased);
+    assert!(
+        (dec_both.worst_margin - dec_xtalk.worst_margin).abs() < 1e-9,
+        "blue noise changed CM margin: {} vs {}",
+        dec_both.worst_margin,
+        dec_xtalk.worst_margin
+    );
+    assert_eq!(round_trip(&c, &files, &d_both), "");
+}
+
+#[test]
+fn colour_equalization_survives_heavier_blur_and_stain() {
+    let c = cfg(InkPlanes::Cmy, 0.4);
+    let files = payload(18_000, 88);
+    for spec in ["blur=0.40", "stain=0.06"] {
+        assert_eq!(
+            round_trip(&c, &files, &Degradation::parse(spec).unwrap()),
+            "",
+            "colour failed under {spec}"
+        );
+    }
 }

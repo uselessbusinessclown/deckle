@@ -165,7 +165,7 @@ fn write_pages_ref(
             PageRef::Mono(g) => (
                 format!(
                     "<</Type/XObject/Subtype/Image/Width {}/Height {}/ImageMask true\
-                     /Decode[1 0]/BitsPerComponent 1/Filter/FlateDecode",
+                     /Decode[1 0]/BitsPerComponent 1/Interpolate false/Filter/FlateDecode",
                     g.w, g.h
                 ),
                 flate(&pack_mask(g)),
@@ -174,7 +174,7 @@ fn write_pages_ref(
                 format!(
                     "<</Type/XObject/Subtype/Image/Width {w}/Height {h}\
                      /ColorSpace[/Indexed/DeviceCMYK {CMYK_PALETTE_MAX} <{CMYK_PALETTE_HEX}>]\
-                     /BitsPerComponent 4/Filter/FlateDecode"
+                     /BitsPerComponent 4/Interpolate false/Filter/FlateDecode"
                 ),
                 flate(&pack_nibbles(*w, *h, idx)),
             ),

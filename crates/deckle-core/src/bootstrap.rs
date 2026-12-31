@@ -317,6 +317,7 @@ pub fn render(
             match desc.compression {
                 0 => "none",
                 1 => "deflate (RFC 1951), raw stream",
+                3 => "LZMA (legacy .lzma format, Python stdlib lzma)",
                 _ => "unknown",
             }
         ),
@@ -328,16 +329,66 @@ pub fn render(
     y += mm2px(4.0);
 
     // ---- the programs as QR
-    for prog in programs.iter() {
-        let blob = deflate(prog.source.as_bytes());
-        let text = base45::encode(&blob);
-        let (codes, chunks) = split_into_tiles(&text, qr_version);
-        let d = hex(&sha256(prog.source.as_bytes()));
+    let encoded_progs: Vec<_> = programs
+        .iter()
+        .map(|prog| {
+            let blob = deflate(prog.source.as_bytes());
+            let text = base45::encode(&blob);
+            let (codes, chunks) = split_into_tiles(&text, qr_version);
+            let d = hex(&sha256(prog.source.as_bytes()));
+            (prog, text, codes, chunks, d)
+        })
+        .collect();
+    let tile_counts: Vec<usize> = encoded_progs.iter().map(|p| p.2.len()).collect();
+    let floor = ((MIN_MODULE_MM * dpi / 25.4).ceil() as usize).max(2);
+    let head_h = font::line_height(head) + (page_h / 500).max(3) + 4;
+    let y_limit = page_h - margin - font::line_height(body) * 2;
+    let units = (qr_size(qr_version) + 2 * QR_QUIET) as usize;
+    let simulate_sheets = |m: usize| -> usize {
+        let tile_px = units * m;
+        let cols = (text_w / tile_px).max(1);
+        let mut sy = y;
+        let mut s_no = sheet_no;
+        let break_page = |sy: &mut usize, s_no: &mut usize| {
+            *s_no += 1;
+            *sy = margin + head_h;
+        };
+        for &count in &tile_counts {
+            let first_h = head_h + font::line_height(body) * 5 + mm2px(2.0) + tile_px;
+            if sy + first_h > y_limit {
+                break_page(&mut sy, &mut s_no);
+            }
+            sy += head_h + font::line_height(body) * 4 + mm2px(2.0);
+            for i in 0..count {
+                let col = i % cols;
+                if col == 0 && i > 0 {
+                    sy += tile_px + font::line_height(body) + mm2px(2.0);
+                }
+                if sy + tile_px + font::line_height(body) > y_limit {
+                    break_page(&mut sy, &mut s_no);
+                }
+            }
+            sy += tile_px + font::line_height(body) + mm2px(5.0);
+        }
+        s_no
+    };
+    let mut best_module = module;
+    let mut best_sheets = simulate_sheets(module);
+    for m in (floor..module).rev() {
+        let s = simulate_sheets(m);
+        if s < best_sheets {
+            best_sheets = s;
+            best_module = m;
+        }
+    }
+    let module = best_module;
+
+    for (prog, text, codes, chunks, d) in encoded_progs {
         prog_meta.push((prog.file, d.clone(), text));
-        let tile_px = (qr_size(qr_version) + 2 * QR_QUIET) as usize * module;
+        let tile_px = units * module;
         let cols = (text_w / tile_px).max(1);
 
-        need!(font::line_height(head) + font::line_height(body) * 4 + tile_px);
+        need!(head_h + font::line_height(body) * 5 + mm2px(2.0) + tile_px);
         heading(
             &mut img,
             margin,
@@ -468,7 +519,7 @@ fn encode_fixed(chars: &[char], version: u8, mask: Option<Mask>) -> Option<QrCod
     let segs = QrSegment::make_segments(&s);
     QrCode::encode_segments_advanced(
         &segs,
-        QrCodeEcc::Medium,
+        QrCodeEcc::Low,
         Version::new(version),
         Version::new(version),
         mask,
