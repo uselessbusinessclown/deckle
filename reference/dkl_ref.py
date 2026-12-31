@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dkl_ref.py - reference decoder for Deckle paper archives, format 0x0100.
+"""dkl_ref.py - reference decoder for Deckle paper archives (0x0100/0x0200).
 
 Reads scanned pages and reconstructs the original files. Written to be
 re-implementable from docs/FORMAT.md alone, and to run on any Python 3 with
@@ -22,16 +22,14 @@ is printed on the same bootstrap page.
 # Copyright (c) 2026 the Deckle authors. Free to copy, use and republish;
 # see the LICENSE file, or https://opensource.org/licenses/MIT
 
-import sys, os, zlib, struct, hashlib, math
+import sys, os, zlib, lzma, struct, hashlib, math
 
 RS_N = 255
 BLOCK_HEADER = 8
 SYNC_PERIOD = 32
 SYNC_BLOCK = 4
-DESC_COLS, DESC_ROWS = 85, 24
-DESC_BLOCK_COLS, DESC_BLOCK_ROWS = 91, 30
-DESC_MARKER = 3
-DESC_UNITS_ACROSS = 272.0
+STRIP_V2 = (255, 8, 4, 263, 16, 263.0, 0x0200)
+STRIP_V1 = (85, 24, 3, 91, 30, 272.0, 0x0100)
 DESC_RS_K = 127
 DESC_LEN = 96
 WHITEN_SEED_DESC = 0x0DEC1E5C0DE5C001
@@ -334,18 +332,49 @@ def sync_marks(cols, rows, f):
     return out
 
 
-def bands_of(cols, rows, f, band_rows):
-    """[(row0, row1, cells, codewords, first_cw)]"""
+def tile_free(cols, rows, f, tx, ty):
+    return all(not is_reserved(cols, rows, f, tx + dx, ty + dy)
+               for dy in range(4) for dx in range(2))
+
+
+def bands_of(cols, rows, f, band_rows, v2=False):
+    """[(row0, row1, units, codewords, first_cw)]"""
+    br = max(band_rows // 4, 1) * 4 if v2 else band_rows
     out, first, r = [], 0, 0
     while r < rows:
-        r1 = min(r + band_rows, rows)
-        cells = sum(1 for y in range(r, r1) for x in range(cols)
+        r1 = min(r + br, rows)
+        if v2:
+            n = sum(1 for ty in range(r, r1 - 3, 4) for tx in range(0, cols - 1, 2)
+                    if tile_free(cols, rows, f, tx, ty))
+            cw = n // RS_N
+        else:
+            n = sum(1 for y in range(r, r1) for x in range(cols)
                     if not is_reserved(cols, rows, f, x, y))
-        cw = cells // (RS_N * 8)
-        out.append((r, r1, cells, cw, first))
+            cw = n // (RS_N * 8)
+        out.append((r, r1, n, cw, first))
         first += cw
         r = r1
     return out
+
+
+def v2_slot_meta(bands, d):
+    order = [b[4] + j for j in range(max((b[3] for b in bands), default=0))
+             for b in bands if j < b[3]]
+    td, gd, gp = d['total_data'], max(d['fec_data'], 1), d['fec_parity']
+    pg = [min((g + 1) * gd, td) - g * gd for g in range((td + gd - 1) // gd)]
+    seq = []
+    for t in range(max(pg, default=0) + gp):
+        for g, dn in enumerate(pg):
+            if t < dn:
+                seq.append((g * gd + t, 0))
+            elif t - dn < gp:
+                seq.append((td + g * gp + t - dn, 1))
+    meta = [None] * len(order)
+    s0, cnt = d['seq_start'], d['blocks']
+    if cnt <= len(order) and s0 + cnt <= len(seq):
+        for i in range(cnt):
+            meta[order[i]] = seq[s0 + i]
+    return meta
 
 
 def choose_a(c):
@@ -541,7 +570,7 @@ def verify_vertical(img, thr, x, y, m):
     for k in (1, 2):
         if abs(up[k] - m) > m * 0.8 or abs(dn[k] - m) > m * 0.8:
             return None
-    return y + (dn[0] - up[0]) / 2.0
+    return y + 0.5 + (dn[0] - up[0]) / 2.0
 
 
 def find_finders(img, thr):
@@ -670,7 +699,7 @@ def locate_br(img, cx, cy, unit):
         x, y = px + dx, py + dy
         if not (0 <= x < img.w and 0 <= y < img.h):
             return None
-        s += img.sample(x, y)
+        s += img.sample(x - 0.5, y - 0.5)
     ring = s / len(pts)
     if ring < 40 or core > ring * 0.55 or ring - core < ring * 0.25:
         return None
@@ -699,33 +728,32 @@ def parse_descriptor(m):
 
 
 def read_descriptor(img, thr, h, aspect, span_x, unit_px):
-    du = 1.0 / DESC_UNITS_ACROSS
-    dv = aspect / DESC_UNITS_ACROSS
-    ds_px = du * span_x
-    top = -(DESC_BLOCK_ROWS + desc_gap_cells(unit_px / ds_px)) * dv
-    mk = DESC_MARKER / 2.0
-    nominal = [(mk, mk), (DESC_BLOCK_COLS - mk, mk),
-               (mk, DESC_BLOCK_ROWS - mk), (DESC_BLOCK_COLS - mk, DESC_BLOCK_ROWS - mk)]
-    dst = []
-    for cx, cy in nominal:
-        px, py = happly(h, cx * du, top + cy * dv)
-        r = refine_dark(img, px, py, ds_px * 2.5)
-        dst.append(r if r else (px, py))
-    hs = homography(nominal, dst)
-    if hs is None:
-        return None
-    cw = bytearray(RS_N)
-    wh = Whitener(WHITEN_SEED_DESC)
-    for r in range(DESC_ROWS):
-        for c in range(DESC_COLS):
-            px, py = happly(hs, c + DESC_MARKER + 0.5, r + DESC_MARKER + 0.5)
-            bit = (1 if img.sample(px, py) < thr.at(px, py) else 0) ^ wh.bit()
-            if bit:
-                i = r * DESC_COLS + c
-                cw[i >> 3] |= 1 << (7 - (i & 7))
-    if not rs_decode(cw, RS_N - DESC_RS_K):
-        return None
-    return parse_descriptor(cw[:DESC_RS_K])
+    for dcols, drows, doff, bcols, brows, uacross, ver_hi in (STRIP_V2, STRIP_V1):
+        du, dv = 1.0 / uacross, aspect / uacross
+        ds_px = du * span_x
+        top = -(brows + desc_gap_cells(unit_px / ds_px)) * dv
+        mk = 1.5
+        nom = [(mk, mk), (bcols - mk, mk), (mk, brows - mk), (bcols - mk, brows - mk)]
+        dst = []
+        for cx, cy in nom:
+            px, py = happly(h, cx * du, top + cy * dv)
+            dst.append(refine_dark(img, px, py, ds_px * 2.5) or (px, py))
+        hs = homography(nom, dst)
+        if hs is None:
+            continue
+        cw = bytearray(RS_N)
+        wh = Whitener(WHITEN_SEED_DESC)
+        for r in range(drows):
+            for c in range(dcols):
+                px, py = happly(hs, c + doff + 0.5, r + doff + 0.5)
+                if (1 if img.sample(px - 0.5, py - 0.5) < thr.at(px, py) else 0) ^ wh.bit():
+                    i = r * dcols + c
+                    cw[i >> 3] |= 1 << (7 - (i & 7))
+        if rs_decode(cw, RS_N - DESC_RS_K):
+            d = parse_descriptor(cw[:DESC_RS_K])
+            if d and (d['format_version'] & 0xFF00) == ver_hi:
+                return d
+    return None
 
 
 # ------------------------------------------------------------- page decoding
@@ -797,8 +825,8 @@ def sample_blocks(img, thr, h, d, span_x):
                 disp[(by // SYNC_PERIOD) * nx + bx // SYNC_PERIOD] = (dx, dy)
 
     def warp_at(cx, cy):
-        gx = min(max(cx / SYNC_PERIOD, 0.0), nx - 1.0)
-        gy = min(max(cy / SYNC_PERIOD, 0.0), ny - 1.0)
+        gx = min(max((cx - 2.0) / SYNC_PERIOD, 0.0), nx - 1.0)
+        gy = min(max((cy - 2.0) / SYNC_PERIOD, 0.0), ny - 1.0)
         x0, y0 = int(gx), int(gy)
         x1, y1 = min(x0 + 1, nx - 1), min(y0 + 1, ny - 1)
         fx, fy = gx - x0, gy - y0
@@ -812,47 +840,75 @@ def sample_blocks(img, thr, h, d, span_x):
                 w += ww
         return (ax / w, ay / w) if w > 1e-6 else (0.0, 0.0)
 
-    bands = bands_of(cols, rows, f, d['band_rows'] or 128)
+    def bit_at(x, y, white):
+        px, py = happly(h, (x + 0.5 - half_f) / wu, (y + 0.5 - half_f) / hv)
+        dx, dy = warp_at(x + 0.5, y + 0.5)
+        px += dx
+        py += dy
+        return (1 if img.sample(px - 0.5, py - 0.5) < thr.at(px, py) else 0) ^ white
+
+    is_v2 = (d['format_version'] & 0xFF00) == 0x0200
+    bands = bands_of(cols, rows, f, d['band_rows'] or 128, is_v2)
     n = sum(b[3] for b in bands)
     cws = [bytearray(RS_N) for _ in range(n)]
     wh = Whitener(WHITEN_SEED_DATA ^ d['page'])
-    for bi, (r0, r1, cells, ncw, first) in enumerate(bands):
-        a = choose_a(cells)
-        b = (d['seed'] + bi * 7919) % max(cells, 1)
-        used = ncw * RS_N * 8
+    for bi, (r0, r1, units, ncw, first) in enumerate(bands):
+        a = choose_a(units)
+        b = (d['seed'] + bi * 7919) % max(units, 1)
         p = 0
-        for y in range(r0, r1):
-            vy = (y + 0.5 - half_f) / hv
-            for x in range(cols):
-                if is_reserved(cols, rows, f, x, y):
-                    continue
-                pp = (a * p + b) % cells
-                white = wh.bit()
-                p += 1
-                if pp >= used or ncw == 0:
-                    continue
-                px, py = happly(h, (x + 0.5 - half_f) / wu, vy)
-                dx, dy = warp_at(x, y)
-                px += dx
-                py += dy
-                if (1 if img.sample(px, py) < thr.at(px, py) else 0) ^ white:
-                    cw = first + pp % ncw
-                    idx = pp // ncw
-                    cws[cw][idx >> 3] |= 1 << (7 - (idx & 7))
+        if is_v2:
+            used = ncw * RS_N
+            for ty in range(r0, r1 - 3, 4):
+                for tx in range(0, cols - 1, 2):
+                    if not tile_free(cols, rows, f, tx, ty):
+                        continue
+                    pp = (a * p + b) % units
+                    p += 1
+                    if pp >= used or ncw == 0:
+                        for _ in range(8):
+                            wh.bit()
+                        continue
+                    byte = 0
+                    for dy in range(4):
+                        for dx in range(2):
+                            if bit_at(tx + dx, ty + dy, wh.bit()):
+                                byte |= 1 << (7 - (dy * 2 + dx))
+                    cws[first + pp % ncw][pp // ncw] = byte
+        else:
+            used = ncw * RS_N * 8
+            for y in range(r0, r1):
+                for x in range(cols):
+                    if is_reserved(cols, rows, f, x, y):
+                        continue
+                    pp = (a * p + b) % units
+                    white = wh.bit()
+                    p += 1
+                    if pp < used and ncw and bit_at(x, y, white):
+                        cw = first + pp % ncw
+                        idx = pp // ncw
+                        cws[cw][idx >> 3] |= 1 << (7 - (idx & 7))
 
+    slot_meta = v2_slot_meta(bands, d) if is_v2 else None
     out, bad = {}, 0
     k = d['rs_k']
-    for cw in cws:
+    for ci, cw in enumerate(cws):
+        if slot_meta is not None and slot_meta[ci] is None:
+            continue
         if not rs_decode(cw, nsym):
             bad += 1
             continue
-        index = int.from_bytes(cw[0:3], 'little')
-        flags = cw[3]
-        payload = bytes(cw[BLOCK_HEADER:k])
-        if crc32c(bytes(cw[0:4]) + payload) != int.from_bytes(cw[4:8], 'little'):
+        if slot_meta is not None:
+            index, flags = slot_meta[ci]
+            payload = bytes(cw[4:k])
+            hdr, crc = index.to_bytes(3, 'little') + bytes([flags]), int.from_bytes(cw[0:4], 'little')
+        else:
+            index, flags = int.from_bytes(cw[0:3], 'little'), cw[3]
+            payload = bytes(cw[BLOCK_HEADER:k])
+            hdr, crc = bytes(cw[0:4]), int.from_bytes(cw[4:8], 'little')
+        if crc32c(hdr + payload) != crc:
             bad += 1
             continue
-        if flags & 0x02 or index == 0x00FFFFFF:
+        if not is_v2 and (flags & 0x02 or index == 0x00FFFFFF):
             continue          # page filler, not payload
         out[index] = (payload, flags)
     if bad:
@@ -871,8 +927,12 @@ def parse_manifest(s):
     o += 2
     meta = []
     for _ in range(n):
+        if o + 2 > len(s):
+            return None
         nl = int.from_bytes(s[o:o + 2], 'little')
         o += 2
+        if o + nl + 40 > len(s):
+            return None
         name = s[o:o + nl].decode('utf-8', 'replace')
         o += nl
         size = int.from_bytes(s[o:o + 8], 'little')
@@ -882,11 +942,16 @@ def parse_manifest(s):
         meta.append((name, size, digest))
     files = []
     for name, size, digest in meta:
+        if o + size > len(s):
+            return None
         data = s[o:o + size]
         o += size
         if hashlib.sha256(data).digest() != digest:
-            sys.stderr.write("  WARNING: '%s' failed its own hash\n" % name)
+            sys.stderr.write("  ERROR: '%s' failed its own hash\n" % name)
+            return None
         files.append((name, data))
+    if o != len(s):
+        return None
     return files
 
 
@@ -952,6 +1017,8 @@ def main(argv):
     payload = b''.join(blocks[i][0] for i in range(nd))[:desc['payload_len']]
     if desc['compression'] == 1:
         payload = zlib.decompressobj(-15).decompress(payload)
+    elif desc['compression'] == 3:
+        payload = lzma.decompress(payload)
     elif desc['compression'] != 0:
         sys.stderr.write("unknown compression id %d\n" % desc['compression'])
         return 1
@@ -960,7 +1027,10 @@ def main(argv):
     ok = digest[:8] == desc['sha_pre']
     files = parse_manifest(payload)
     if files is None:
-        sys.stderr.write("the recovered stream is not a Deckle manifest\n")
+        sys.stderr.write("the recovered stream is not a valid Deckle manifest\n")
+        return 1
+    sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
+    if not ok:
         return 1
     os.makedirs(outdir, exist_ok=True)
     for name, data in files:
@@ -972,8 +1042,7 @@ def main(argv):
         with open(p, 'wb') as fh:
             fh.write(data)
         sys.stderr.write("wrote %s (%d bytes)\n" % (p, len(data)))
-    sys.stderr.write("document hash %s\n" % ("verified" if ok else "MISMATCH"))
-    return 0 if ok else 1
+    return 0
 
 
 def write_blocks(path, desc, blocks):

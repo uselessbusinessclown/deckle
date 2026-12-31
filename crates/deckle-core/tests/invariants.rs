@@ -179,12 +179,12 @@ fn recovers_a_lost_page_at_sufficient_parity() {
 
 #[test]
 fn blocks_are_spread_evenly_so_the_loss_promise_holds() {
-    // The estimator prints "any 1 of N sheets may be destroyed". That is only
-    // true if the sheets carry equal shares: filling them greedily leaves the
-    // last one nearly empty, and then losing a full sheet costs far more than
-    // 1/N of the blocks. Pick a payload that just spills onto a third sheet.
+    // The estimator prints "any k of N sheets may be destroyed". That requires
+    // sheets to carry equal shares (differing by at most 1 block) and unused
+    // slack on parity archives to reinforce FEC rather than sitting idle.
     let c = cfg(254, Ecc::Q, 0.6);
-    let per_sheet = doc::plan(&c, 1).unwrap().blocks_per_page * 183;
+    let p1 = doc::plan(&c, 1).unwrap();
+    let per_sheet = p1.blocks_per_page * p1.payload_per_block;
     let files = payload(per_sheet * 2 + 400, 30);
     let plan = doc::estimate(&c, &files).unwrap().plan;
     assert!(plan.pages >= 3, "want a barely-spilled last sheet");
@@ -192,10 +192,10 @@ fn blocks_are_spread_evenly_so_the_loss_promise_holds() {
         plan.blocks_per_sheet * plan.pages >= plan.total_blocks,
         "every block must land somewhere"
     );
-    let spare = plan.blocks_per_page - plan.blocks_per_sheet;
     assert!(
-        spare > 0,
-        "a spilled archive should leave slack on every sheet"
+        plan.sheet_loss_tolerance() >= 1,
+        "expected >= 1 sheet loss tolerance, got {}",
+        plan.sheet_loss_tolerance()
     );
 
     let enc = doc::encode(&c, &files).unwrap();
@@ -204,11 +204,13 @@ fn blocks_are_spread_evenly_so_the_loss_promise_holds() {
         .iter()
         .map(|p| p.descriptor.block_count as usize)
         .collect();
-    // The property that matters is not that the sheets are exactly equal, but
-    // that the *fullest* one is still within the parity budget: losing it must
-    // cost each group no more than its parity can rebuild.
-    let fullest = *counts.iter().max().unwrap() as f64;
-    let share = fullest / plan.total_blocks as f64;
+    let min_c = *counts.iter().min().unwrap();
+    let max_c = *counts.iter().max().unwrap();
+    assert!(
+        max_c - min_c <= 1,
+        "sheets must differ by at most 1 block, got {counts:?}"
+    );
+    let share = max_c as f64 / plan.total_blocks as f64;
     let parity_fraction = plan.group_parity as f64 / (plan.group_data + plan.group_parity) as f64;
     assert!(
         share <= parity_fraction,
@@ -226,6 +228,23 @@ fn blocks_are_spread_evenly_so_the_loss_promise_holds() {
             plan.pages
         );
     }
+
+    // Without parity, a spilled archive still spreads evenly and leaves slack on every sheet.
+    let c0 = cfg(254, Ecc::Q, 0.0);
+    let enc0 = doc::encode(&c0, &files).unwrap();
+    let counts0: Vec<usize> = enc0
+        .pages
+        .iter()
+        .map(|p| p.descriptor.block_count as usize)
+        .collect();
+    assert!(
+        counts0.iter().max().unwrap() - counts0.iter().min().unwrap() <= 1,
+        "no-parity sheets must also spread evenly: {counts0:?}"
+    );
+    assert!(
+        enc0.plan.blocks_per_page > enc0.plan.blocks_per_sheet,
+        "a spilled no-parity archive leaves slack on every sheet"
+    );
 }
 
 #[test]
@@ -442,4 +461,177 @@ fn black_is_the_default_and_colour_is_opt_in() {
         enc.pages[0].descriptor.cal_period == 0,
         "no colour structure on a black page"
     );
+}
+
+#[test]
+fn band_row_search_maximizes_page_capacity() {
+    use deckle_core::layout::{bands_ink, bands_v2_ink, FormatVersion, PageGeometry, BAND_ROWS};
+    for ver in [FormatVersion::V1, FormatVersion::V2] {
+        for paper in ["a4", "letter", "105x148"] {
+            for ink in [InkPlanes::K, InkPlanes::Cm, InkPlanes::Cmy] {
+                let c = Config {
+                    paper: Paper::parse(paper).unwrap(),
+                    ink_planes: ink,
+                    format_version: ver,
+                    ..Config::default()
+                };
+                let geo = PageGeometry::plan(&c).unwrap();
+                assert!(
+                    (96..=160).contains(&geo.band_rows),
+                    "band_rows {} outside 96..=160 on {ver:?} {paper} {ink:?}",
+                    geo.band_rows
+                );
+                let fixed: usize = match ver {
+                    FormatVersion::V1 => bands_ink(
+                        geo.cols,
+                        geo.rows,
+                        geo.fid_cells,
+                        geo.fid_unit,
+                        ink,
+                        BAND_ROWS,
+                    ),
+                    FormatVersion::V2 => bands_v2_ink(
+                        geo.cols,
+                        geo.rows,
+                        geo.fid_cells,
+                        geo.fid_unit,
+                        ink,
+                        BAND_ROWS,
+                    ),
+                }
+                .iter()
+                .map(|b| b.codewords)
+                .sum();
+                assert!(
+                    geo.codewords >= fixed,
+                    "chosen band_rows={} yielded {} < fixed {} on {ver:?} {paper} {ink:?}",
+                    geo.band_rows,
+                    geo.codewords,
+                    fixed
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn equalization_recovers_heavy_blur_dotgain_and_shadow() {
+    let c = cfg(254, Ecc::Q, 0.2);
+    let files = payload(10_000, 42);
+    let cases = [
+        "blur=0.55",
+        "dotgain=0.35",
+        "blur=0.35,dotgain=0.20",
+        "illum=0.80",
+    ];
+    let mut bad = Vec::new();
+    for spec in cases {
+        let d = Degradation::parse(spec).unwrap();
+        let e = round_trip(&c, &files, &d, &[]);
+        if !e.is_empty() {
+            bad.push(format!("{spec}: {e}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "heavy degradations failed equalization:\n  {}",
+        bad.join("\n  ")
+    );
+}
+
+#[test]
+fn lzma_auto_shrinks_structured_archive_and_round_trips() {
+    use deckle_core::descriptor::COMPRESSION_LZMA;
+    use deckle_core::layout::CompressionMode;
+
+    let mut text = Vec::new();
+    for i in 0..450 {
+        text.extend_from_slice(
+            format!(
+                "record_{i:04}: host=vault-{:02}.internal key=sha256:{:016x} status=active\n",
+                i % 11,
+                (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            )
+            .as_bytes(),
+        );
+    }
+    let files = vec![FileEntry {
+        name: "vault.log".into(),
+        data: text,
+    }];
+    let mut c_auto = cfg(254, Ecc::Q, 0.2);
+    c_auto.compression = CompressionMode::Auto;
+    let mut c_def = c_auto;
+    c_def.compression = CompressionMode::Deflate;
+
+    let est_auto = doc::estimate(&c_auto, &files).unwrap();
+    let est_def = doc::estimate(&c_def, &files).unwrap();
+    assert_eq!(est_auto.compression, COMPRESSION_LZMA);
+    assert!(est_auto.compressed_bytes < est_def.compressed_bytes);
+    assert_eq!(
+        round_trip(&c_auto, &files, &Degradation::default(), &[]),
+        ""
+    );
+}
+
+#[test]
+fn v2_improves_sheet_capacity_and_decodes_v1_compat() {
+    use deckle_core::layout::{FormatVersion, PageGeometry};
+
+    for paper in ["a4", "letter", "105x148"] {
+        for ink in [InkPlanes::K, InkPlanes::Cm, InkPlanes::Cmy] {
+            let base = Config {
+                paper: Paper::parse(paper).unwrap(),
+                ink_planes: ink,
+                ..Config::default()
+            };
+            let g1 = PageGeometry::plan(&Config {
+                format_version: FormatVersion::V1,
+                ..base
+            })
+            .unwrap();
+            let g2 = PageGeometry::plan(&Config {
+                format_version: FormatVersion::V2,
+                ..base
+            })
+            .unwrap();
+            assert!(
+                g2.payload_bytes_per_page() > g1.payload_bytes_per_page(),
+                "expected v2 ({}) > v1 ({}) on {paper} {ink:?}",
+                g2.payload_bytes_per_page(),
+                g1.payload_bytes_per_page()
+            );
+        }
+    }
+
+    // Legacy v1 pages must continue to decode automatically without flags.
+    let mut c1 = cfg(254, Ecc::Q, 0.2);
+    c1.format_version = FormatVersion::V1;
+    let files = payload(14_000, 99);
+    let enc = doc::encode(&c1, &files).unwrap();
+    assert_eq!(enc.pages[0].descriptor.format_version, 0x0100);
+    assert_eq!(round_trip(&c1, &files, &Degradation::default(), &[]), "");
+    assert_eq!(
+        round_trip(
+            &c1,
+            &files,
+            &Degradation::parse("blur=0.3,noise=20,rotate=1.5").unwrap(),
+            &[]
+        ),
+        ""
+    );
+}
+
+#[test]
+fn v2_byte_tiles_survive_heavy_localized_bursts() {
+    let c = cfg(254, Ecc::Q, 0.2);
+    let files = payload(12_000, 107);
+    for spec in ["blobs=600", "folds=6", "stain=0.10"] {
+        let d = Degradation::parse(spec).unwrap();
+        assert_eq!(
+            round_trip(&c, &files, &d, &[]),
+            "",
+            "v2 2x4 byte-tiles should survive {spec}"
+        );
+    }
 }

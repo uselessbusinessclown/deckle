@@ -8,7 +8,7 @@ use deckle_core::bitmap::Scan;
 use deckle_core::bootstrap;
 use deckle_core::degrade::{apply_scan_masked, Degradation};
 use deckle_core::doc::{self, Estimate, FileEntry};
-use deckle_core::layout::{Config, Ecc, InkPlanes, Paper};
+use deckle_core::layout::{CompressionMode, Config, Ecc, FormatVersion, InkPlanes, Paper};
 use deckle_core::pdf;
 use deckle_core::raster;
 use deckle_core::sha256::hex;
@@ -34,6 +34,7 @@ OPTIONS
                    number of dots at this resolution         (default 600)
   --ecc L|M|Q|H    symbol error correction                   (default Q)
   --parity F       cross-block parity ratio, 0 to disable    (default 0.20)
+  --compression M  auto | deflate | lzma | none              (default auto)
   --ink k|cm|cmy   ink planes carrying payload               (default k)
                    k   black only. The only mode rated for long-term
                        storage, and what you want on laser toner
@@ -42,6 +43,7 @@ OPTIONS
                        read in the noisiest scanner channel
                    cmy all three, 3 bits per cell, about 3x. The most
                        capacity and the least durable
+  --format-version 1|2  archive page format version          (default 2)
   --format png|pdf|both                                      (default both)
   --no-bootstrap   omit the decoding documentation            (default: on)
                    The bootstrap page carries the format, the procedure
@@ -164,10 +166,21 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 }
                 o.cfg.parity_ratio = v;
             }
+            "--compression" => {
+                let v = val(&mut i)?;
+                o.cfg.compression = CompressionMode::parse(&v).ok_or(format!(
+                    "bad --compression '{v}', use auto, deflate, lzma or none"
+                ))?;
+            }
             "--ink" => {
                 let v = val(&mut i)?;
                 o.cfg.ink_planes =
                     InkPlanes::parse(&v).ok_or(format!("bad --ink '{v}', use k, cm or cmy"))?;
+            }
+            "--format-version" => {
+                let v = val(&mut i)?;
+                o.cfg.format_version = FormatVersion::parse(&v)
+                    .ok_or(format!("bad --format-version '{v}', use 1 or 2"))?;
             }
             "--format" => {
                 let v = val(&mut i)?.to_ascii_lowercase();
@@ -223,6 +236,15 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn compression_name(code: u8) -> &'static str {
+    match code {
+        deckle_core::descriptor::COMPRESSION_NONE => "none",
+        deckle_core::descriptor::COMPRESSION_DEFLATE => "deflate",
+        deckle_core::descriptor::COMPRESSION_LZMA => "lzma",
+        _ => "unknown",
+    }
+}
+
 fn est_json(e: &Estimate) -> String {
     let p = &e.plan;
     format!(
@@ -230,15 +252,12 @@ fn est_json(e: &Estimate) -> String {
 \"usable_bytes_per_sheet\":{},\"cells_per_sheet\":{},\"structural_overhead\":{:.5},\
 \"blocks_per_sheet\":{},\"payload_per_block\":{},\"data_blocks\":{},\"parity_blocks\":{},\
 \"fec_groups\":{},\"group_data\":{},\"group_parity\":{},\"data_sheets\":{},\
-\"parity_sheets\":{},\"total_sheets\":{},\"grid\":\"{}x{}\",\"cell_um\":{},\"ecc\":\"{}\",\
+\"parity_sheets\":{},\"total_sheets\":{},\"sheet_loss_tolerance\":{},\
+\"grid\":\"{}x{}\",\"cell_um\":{},\"ecc\":\"{}\",\
 \"provenance\":\"blind\",\"warnings\":[{}]}}",
         e.input_bytes,
         e.compressed_bytes,
-        if e.compression == 1 {
-            "deflate"
-        } else {
-            "none"
-        },
+        compression_name(e.compression),
         e.usable_bytes_per_sheet,
         e.cells_per_sheet,
         e.structural_overhead,
@@ -252,9 +271,10 @@ fn est_json(e: &Estimate) -> String {
         e.data_sheets(),
         e.parity_sheets(),
         p.pages,
+        p.sheet_loss_tolerance(),
         p.geo.cols,
         p.geo.rows,
-        p.geo.cell_mm * 1000.0,
+        (p.geo.cell_mm * 1000.0).round() as u32,
         p.geo.ecc,
         e.warnings
             .iter()
@@ -275,16 +295,17 @@ fn print_estimate(e: &Estimate, json: bool) {
     } else {
         1.0
     };
+    let comp_label = if e.compression == deckle_core::descriptor::COMPRESSION_NONE {
+        "stored"
+    } else {
+        compression_name(e.compression)
+    };
     println!("Input              {} bytes", e.input_bytes);
     println!(
         "Compressed         {} bytes  ({:.1}% of input, {})",
         e.compressed_bytes,
         ratio * 100.0,
-        if e.compression == 1 {
-            "deflate"
-        } else {
-            "stored"
-        }
+        comp_label
     );
     println!(
         "Grid               {} x {} cells at {:.0} um  ({:.2}% structure)",
@@ -308,8 +329,7 @@ fn print_estimate(e: &Estimate, json: bool) {
         p.pages
     );
     if p.parity_blocks > 0 && p.pages > 1 {
-        let tol = (p.pages as f64 * p.group_parity as f64 / (p.group_data + p.group_parity) as f64)
-            .floor() as usize;
+        let tol = p.sheet_loss_tolerance();
         println!(
             "Loss tolerance     any {} of {} sheets may be destroyed or missing",
             tol, p.pages
@@ -756,5 +776,42 @@ mod tests {
             .err()
             .unwrap();
         assert!(ink_err.contains("cm"), "expected cm in error: {ink_err}");
+        assert_eq!(
+            parse(&s(&["encode", "a.bin", "--compression", "lzma"]))
+                .unwrap()
+                .cfg
+                .compression,
+            CompressionMode::Lzma
+        );
+        assert_eq!(
+            parse(&s(&["encode", "a.bin", "--compression", "deflate"]))
+                .unwrap()
+                .cfg
+                .compression,
+            CompressionMode::Deflate
+        );
+        assert_eq!(
+            parse(&s(&["encode", "a.bin", "--compression", "none"]))
+                .unwrap()
+                .cfg
+                .compression,
+            CompressionMode::None
+        );
+        assert!(parse(&s(&["encode", "a.bin", "--compression", "zstd"])).is_err());
+        assert_eq!(
+            parse(&s(&["encode", "a.bin", "--format-version", "1"]))
+                .unwrap()
+                .cfg
+                .format_version,
+            FormatVersion::V1
+        );
+        assert_eq!(
+            parse(&s(&["encode", "a.bin", "--format-version", "2"]))
+                .unwrap()
+                .cfg
+                .format_version,
+            FormatVersion::V2
+        );
+        assert!(parse(&s(&["encode", "a.bin", "--format-version", "3"])).is_err());
     }
 }

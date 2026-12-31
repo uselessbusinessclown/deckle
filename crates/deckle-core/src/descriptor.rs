@@ -13,10 +13,14 @@ use crate::crc::crc32c;
 use crate::layout::{Ecc, RS_N};
 
 pub const MAGIC: &[u8; 4] = b"DKLP";
-pub const FORMAT_VERSION: u16 = 0x0100;
-/// Colour pages carry a different version, so a decoder that predates colour
+pub const FORMAT_VERSION_V1: u16 = 0x0100;
+/// v1 colour pages carry a different version, so a decoder that predates colour
 /// mode refuses them by name instead of misreading them (PLAN.md 18.9).
-pub const FORMAT_VERSION_COLOUR: u16 = 0x0110;
+pub const FORMAT_VERSION_V1_COLOUR: u16 = 0x0110;
+/// v2 raster format: full-width descriptor strip (255x8), implicit block index
+/// (4-byte CRC-32C header), and 2x4 byte-tile interleaving matched to GF(2^8).
+pub const FORMAT_VERSION: u16 = 0x0200;
+pub const FORMAT_VERSION_COLOUR: u16 = 0x0210;
 pub const SYMBOLOGY_RASTER_K: u16 = 1;
 pub const DESC_LEN: usize = 96;
 
@@ -66,6 +70,9 @@ pub struct Descriptor {
 
 pub const COMPRESSION_NONE: u8 = 0;
 pub const COMPRESSION_DEFLATE: u8 = 1;
+/// ID 2 is reserved for zstd (PLAN.md section 12.1).
+/// ID 3 is legacy `.lzma` (FORMAT_ALONE), decoded by Python 3's standard library `lzma` module.
+pub const COMPRESSION_LZMA: u8 = 3;
 pub const FEC_NONE: u8 = 0;
 pub const FEC_RS8_CAUCHY: u8 = 1;
 pub const PROVENANCE_BLIND: u8 = 0;
@@ -170,6 +177,18 @@ impl Descriptor {
 
     pub fn ink(&self) -> Option<crate::layout::InkPlanes> {
         crate::layout::InkPlanes::from_code(self.ink_planes)
+    }
+
+    pub fn version(&self) -> Option<crate::layout::FormatVersion> {
+        match self.format_version {
+            FORMAT_VERSION_V1 | FORMAT_VERSION_V1_COLOUR => Some(crate::layout::FormatVersion::V1),
+            FORMAT_VERSION | FORMAT_VERSION_COLOUR => Some(crate::layout::FormatVersion::V2),
+            _ => None,
+        }
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.version() == Some(crate::layout::FormatVersion::V2)
     }
 
     pub fn ecc(&self) -> Option<Ecc> {

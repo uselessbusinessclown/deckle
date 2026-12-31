@@ -78,36 +78,95 @@ pub fn build_cells(
 
     let mut wh = Whitener::new(WHITEN_SEED_DATA ^ page_index as u64);
     let mut filler = Rng::new(0xF111_E7C0 ^ page_index as u64);
-    for (bi, band) in geo.bands.iter().enumerate() {
-        let a = choose_interleave_a(band.cells) as u64;
-        let per_plane = band.codewords / planes;
-        let used = per_plane * RS_N * 8;
-        let mut i: usize = 0;
-        for y in band.row0..band.row1 {
-            for x in 0..cols {
-                if is_reserved_ink(cols, rows, f, u, geo.ink, x, y) {
-                    continue;
-                }
-                let mut v = 0u8;
-                for p in 0..planes {
-                    let off = plane_offset(seed, bi, p, band.cells);
-                    let pp = ((a * i as u64 + off) % band.cells as u64) as usize;
-                    let bit = if pp < used && per_plane > 0 {
-                        let cw = band.first_cw + p * per_plane + pp % per_plane;
-                        let bi2 = pp / per_plane;
-                        codewords[cw][bi2 / 8] >> (7 - (bi2 % 8)) & 1 != 0
-                    } else {
-                        filler.next_bool()
-                    };
-                    if bit ^ wh.next_bit() {
-                        v |= 1 << p;
+    match geo.format_version {
+        FormatVersion::V1 => {
+            for (bi, band) in geo.bands.iter().enumerate() {
+                let a = choose_interleave_a(band.cells) as u64;
+                let per_plane = band.codewords / planes;
+                let used = per_plane * RS_N * 8;
+                let mut i: usize = 0;
+                for y in band.row0..band.row1 {
+                    for x in 0..cols {
+                        if is_reserved_ink(cols, rows, f, u, geo.ink, x, y) {
+                            continue;
+                        }
+                        let mut v = 0u8;
+                        for p in 0..planes {
+                            let off = plane_offset(seed, bi, p, band.cells);
+                            let pp = ((a * i as u64 + off) % band.cells as u64) as usize;
+                            let bit = if pp < used && per_plane > 0 {
+                                let cw = band.first_cw + p * per_plane + pp % per_plane;
+                                let bi2 = pp / per_plane;
+                                codewords[cw][bi2 / 8] >> (7 - (bi2 % 8)) & 1 != 0
+                            } else {
+                                filler.next_bool()
+                            };
+                            if bit ^ wh.next_bit() {
+                                v |= 1 << p;
+                            }
+                        }
+                        cells[y * cols + x] = v;
+                        i += 1;
                     }
                 }
-                cells[y * cols + x] = v;
-                i += 1;
+                debug_assert_eq!(i, band.cells);
             }
         }
-        debug_assert_eq!(i, band.cells);
+        FormatVersion::V2 => {
+            // Paint any unreserved border cells outside complete 2x4 tiles with
+            // uniform 50/50 ink noise so WhiteMap and equalization see no blank strips.
+            let mask = (1u8 << planes) - 1;
+            for y in 0..rows {
+                for x in 0..cols {
+                    if !is_reserved_ink(cols, rows, f, u, geo.ink, x, y) {
+                        cells[y * cols + x] = (filler.next_u32() as u8) & mask;
+                    }
+                }
+            }
+            for (bi, band) in geo.bands.iter().enumerate() {
+                let a = choose_interleave_a(band.tiles) as u64;
+                let per_plane = band.codewords / planes;
+                let used_tiles = per_plane * RS_N;
+                let mut ti: usize = 0;
+                let mut ty = band.row0;
+                while ty + TILE_H <= band.row1 {
+                    let mut tx = 0usize;
+                    while tx + TILE_W <= cols {
+                        if tile_is_free(cols, rows, f, u, geo.ink, tx, ty) {
+                            let mut sym_byte = [0u8; 3];
+                            for p in 0..planes {
+                                let off = plane_offset(seed, bi, p, band.tiles);
+                                let pp = ((a * ti as u64 + off) % band.tiles as u64) as usize;
+                                sym_byte[p] = if pp < used_tiles && per_plane > 0 {
+                                    let cw = band.first_cw + p * per_plane + pp % per_plane;
+                                    let sym = pp / per_plane;
+                                    codewords[cw][sym]
+                                } else {
+                                    filler.next_u32() as u8
+                                };
+                            }
+                            for dy in 0..TILE_H {
+                                for dx in 0..TILE_W {
+                                    let bit_k = dy * TILE_W + dx;
+                                    let mut v = 0u8;
+                                    for p in 0..planes {
+                                        let bit = (sym_byte[p] >> (7 - bit_k)) & 1 != 0;
+                                        if bit ^ wh.next_bit() {
+                                            v |= 1 << p;
+                                        }
+                                    }
+                                    cells[(ty + dy) * cols + tx + dx] = v;
+                                }
+                            }
+                            ti += 1;
+                        }
+                        tx += TILE_W;
+                    }
+                    ty += TILE_H;
+                }
+                debug_assert_eq!(ti, band.tiles);
+            }
+        }
     }
     cells
 }
@@ -165,12 +224,13 @@ pub fn render_masked(geo: &PageGeometry, cells: &[u8], strip: &[bool]) -> (Rgb, 
         }
     }
     // The descriptor strip is black only, always (PLAN.md 18.7).
+    let spec = geo.strip_spec();
     let ds = geo.desc_cell_mm();
     let left = geo.desc_left_mm();
     let top = geo.desc_top_mm();
-    for y in 0..DESC_BLOCK_ROWS {
-        for x in 0..DESC_BLOCK_COLS {
-            if !strip[y * DESC_BLOCK_COLS + x] {
+    for y in 0..spec.block_rows {
+        for x in 0..spec.block_cols {
+            if !strip[y * spec.block_cols + x] {
                 continue;
             }
             let x0 = mm2px(left + x as f64 * ds).round() as usize;
@@ -272,12 +332,36 @@ impl WhiteMap {
 pub struct Calibration {
     /// One reflectance triple per ink state, indexed by its ink bits.
     centroids: Vec<[f64; 3]>,
+    /// Per-channel inverse-variance weights. Unused channels (`c >= planes`)
+    /// have weight 0.0 so e.g. blue-channel noise can never influence `--ink cm`.
+    weights: [f64; 3],
     pub white: WhiteMap,
     pub patches: usize,
     /// Planes whose two states are no longer distinguishable - an ink that has
     /// faded away. Reported with zero confidence so its blocks reach parity.
     pub dead: [bool; 3],
     pub planes: usize,
+}
+
+/// Robust centre and spread (IQR-based sigma) of a slice of patch samples.
+/// Using the middle 50% keeps folds, speckles and stains hitting a handful of
+/// calibration patches from poisoning the whole page's centroids.
+fn robust_mean_and_var(vals: &mut [f64]) -> (f64, f64) {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 {
+        return (1.0, 0.0);
+    }
+    if n < 4 {
+        let m = vals[n / 2];
+        return (m, 0.0);
+    }
+    let lo = n / 4;
+    let hi = n - lo;
+    let mean = vals[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
+    let iqr = (vals[hi - 1] - vals[lo]).max(0.0);
+    let sd = iqr / 1.349;
+    (mean, sd * sd)
 }
 
 /// Fit the colour model from the calibration lattice.
@@ -291,6 +375,11 @@ pub struct Calibration {
 /// under blur, because contrast loss contracts every state toward the local mean
 /// without changing which centroid is nearest.
 ///
+/// Centroids are computed via interquartile trimmed mean so stained or folded
+/// patches do not drag the global model, and channels are weighted by measured
+/// inverse variance (with inactive channels zeroed so `--ink cm` is strictly
+/// immune to blue-channel noise even under ink crosstalk).
+///
 /// The patches age with the data, so the model tracks the ink rather than a
 /// factory assumption.
 pub fn calibrate(
@@ -302,44 +391,66 @@ pub fn calibrate(
     cell_px: f64,
 ) -> Option<Calibration> {
     let n_states = 1usize << planes;
-    let mut sum = vec![[0.0f64; 3]; n_states];
-    let mut count = vec![0usize; n_states];
+    let mut samples: Vec<[Vec<f64>; 3]> = (0..n_states)
+        .map(|_| [Vec::new(), Vec::new(), Vec::new()])
+        .collect();
     for &(px, py, state) in patches {
         let st = (state as usize) & (n_states - 1);
         // The patch is four cells across, so average well inside it. Each
-        // channel is read at its own plane's position, since the inks do not
-        // land exactly on top of each other.
+        // active channel is read at its own plane's position, since the inks do
+        // not land exactly on top of each other.
         let o = cell_px * 0.8;
-        for c in 0..3 {
-            let p = plane_pos(c.min(planes - 1), px as f64 + 2.0, py as f64 + 2.0);
-            let v = (img.sample(c, p.x, p.y)
-                + img.sample(c, p.x - o, p.y - o)
-                + img.sample(c, p.x + o, p.y - o)
-                + img.sample(c, p.x - o, p.y + o)
-                + img.sample(c, p.x + o, p.y + o))
+        for c in 0..planes {
+            let p = plane_pos(c, px as f64 + 2.0, py as f64 + 2.0);
+            let (sx, sy) = (p.x - 0.5, p.y - 0.5);
+            let v = (img.sample(c, sx, sy)
+                + img.sample(c, sx - o, sy - o)
+                + img.sample(c, sx + o, sy - o)
+                + img.sample(c, sx - o, sy + o)
+                + img.sample(c, sx + o, sy + o))
                 / 5.0;
-            sum[st][c] += v / white.at(p.x, p.y, c);
+            samples[st][c].push(v / white.at(p.x, p.y, c));
         }
-        count[st] += 1;
     }
     // Every ink combination has to have been seen, or the model has a hole in it.
-    if count.contains(&0) {
+    if samples.iter().any(|s| s[0].is_empty()) {
         return None;
     }
-    let centroids: Vec<[f64; 3]> = (0..n_states)
-        .map(|s| std::array::from_fn(|c| sum[s][c] / count[s] as f64))
-        .collect();
+
+    let mut centroids = vec![[1.0f64; 3]; n_states];
+    let mut var_sum = [0.0f64; 3];
+    for s in 0..n_states {
+        for c in 0..planes {
+            let (m, var) = robust_mean_and_var(&mut samples[s][c]);
+            centroids[s][c] = m;
+            var_sum[c] += var;
+        }
+    }
+
+    // Channel weights: inverse of mean within-state variance, floored so clean
+    // renders stay unweighted [1, 1, 1] while noisy channels (especially blue)
+    // are down-weighted rather than corrupting cleaner ink planes.
+    let mut raw_w = [0.0f64; 3];
+    let mut max_w = 0.0f64;
+    for c in 0..planes {
+        let v = (var_sum[c] / n_states as f64).max(0.0025);
+        raw_w[c] = 1.0 / v;
+        max_w = max_w.max(raw_w[c]);
+    }
+    let mut weights = [0.0f64; 3];
+    for c in 0..planes {
+        weights[c] = (raw_w[c] / max_w.max(1e-9)).clamp(0.15, 1.0);
+    }
 
     // A plane is dead when flipping its bit no longer moves the colour: the ink
-    // has faded past the point of being visible. The bar is low on purpose -
-    // this is about the model having no signal to work with, not about judging
-    // readability, since a weak plane that fails decoding reaches parity anyway.
+    // has faded past the point of being visible. Measure over active channels
+    // only so an unused channel can neither mask nor trigger a dead-plane call.
     let mut dead = [false; 3];
     for p in 0..planes {
         let mut worst = f64::MAX;
         for s in 0..n_states {
             if s >> p & 1 == 0 {
-                let d = dist2(&centroids[s], &centroids[s | 1 << p]).sqrt();
+                let d = dist2_active(&centroids[s], &centroids[s | 1 << p], planes).sqrt();
                 worst = worst.min(d);
             }
         }
@@ -347,6 +458,7 @@ pub fn calibrate(
     }
     Some(Calibration {
         centroids,
+        weights,
         white,
         patches: patches.len(),
         dead,
@@ -355,25 +467,43 @@ pub fn calibrate(
 }
 
 #[inline]
-fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum()
+fn dist2_active(a: &[f64; 3], b: &[f64; 3], planes: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..planes {
+        let d = a[i] - b[i];
+        s += d * d;
+    }
+    s
+}
+
+#[inline]
+fn dist2_weighted(a: &[f64; 3], b: &[f64; 3], w: &[f64; 3], planes: usize) -> f64 {
+    let mut s = 0.0;
+    for i in 0..planes {
+        let d = a[i] - b[i];
+        s += w[i] * d * d;
+    }
+    s
 }
 
 impl Calibration {
-    /// Reflectance of one cell, each channel read at its own plane's position.
+    /// Reflectance of one cell, each active channel read at its own plane's position.
     #[inline]
     pub fn reflectance(&self, img: &Rgb, at: &[Point; 3], cell_px: f64) -> [f64; 3] {
         let o = cell_px * 0.13;
-        std::array::from_fn(|c| {
+        let mut out = [1.0f64; 3];
+        for c in 0..self.planes {
             let p = at[c];
-            let v = (img.sample(c, p.x, p.y)
-                + img.sample(c, p.x - o, p.y - o)
-                + img.sample(c, p.x + o, p.y - o)
-                + img.sample(c, p.x - o, p.y + o)
-                + img.sample(c, p.x + o, p.y + o))
+            let (sx, sy) = (p.x - 0.5, p.y - 0.5);
+            let v = (img.sample(c, sx, sy)
+                + img.sample(c, sx - o, sy - o)
+                + img.sample(c, sx + o, sy - o)
+                + img.sample(c, sx - o, sy + o)
+                + img.sample(c, sx + o, sy + o))
                 / 5.0;
-            v / self.white.at(p.x, p.y, c)
-        })
+            out[c] = v / self.white.at(p.x, p.y, c);
+        }
+        out
     }
 
     /// Decide each plane by which measured state the cell is closest to.
@@ -386,7 +516,7 @@ impl Calibration {
         let mut best = [f64::MAX; 3];
         let mut best_set = [f64::MAX; 3];
         for (s, c) in self.centroids.iter().enumerate() {
-            let d = dist2(c, &r);
+            let d = dist2_weighted(c, &r, &self.weights, self.planes);
             for p in 0..self.planes {
                 if s >> p & 1 == 0 {
                     best[p] = best[p].min(d);

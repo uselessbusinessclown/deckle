@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+// v1 (0x0100 / 0x0110) descriptor strip geometry (retained for decoding v1 pages).
 pub const DESC_COLS: usize = 85;
 pub const DESC_ROWS: usize = 24;
 pub const DESC_BLOCK_COLS: usize = 91; // data plus the corner-marker ring
@@ -18,6 +19,79 @@ pub const DESC_MARKER: usize = 3; // corner marker side, in descriptor cells
                                   // from its geometry, the decoder from the finder unit it just found in pixels.
 pub const DESC_UNITS_ACROSS: f64 = 272.0; // strip cell = fiducial width / this
 pub const DESC_RS_K: usize = 127; // RS(255,127): corrects 64 of 255 symbols
+
+// v2 (0x0200 / 0x0210) full-width descriptor strip geometry:
+// 255x8 data bits (exact 2040-bit RS(255,127) codeword) framed by a 1-cell
+// white quiet ring and six 3x3 markers (four corners plus top/bottom midpoints
+// for curl tracking), cutting header height nearly in half on A4/Letter.
+pub const DESC_V2_COLS: usize = 255;
+pub const DESC_V2_ROWS: usize = 8;
+pub const DESC_V2_MARKER: usize = 3;
+pub const DESC_V2_QUIET: usize = 1;
+pub const DESC_V2_DATA_OFF: usize = DESC_V2_MARKER + DESC_V2_QUIET;
+pub const DESC_V2_BLOCK_COLS: usize = DESC_V2_COLS + 2 * DESC_V2_DATA_OFF;
+pub const DESC_V2_BLOCK_ROWS: usize = DESC_V2_ROWS + 2 * DESC_V2_DATA_OFF;
+pub const DESC_V2_UNITS_ACROSS: f64 = 263.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FormatVersion {
+    /// Legacy 0x0100 / 0x0110 format (85x24 strip, 8-byte block header, bit interleaving).
+    V1,
+    /// Current 0x0200 / 0x0210 format (255x8 strip, 4-byte CRC header, 2x4 byte-tile interleaving).
+    #[default]
+    V2,
+}
+
+impl FormatVersion {
+    pub fn parse(s: &str) -> Option<FormatVersion> {
+        match s.to_ascii_lowercase().as_str() {
+            "1" | "v1" => Some(FormatVersion::V1),
+            "2" | "v2" => Some(FormatVersion::V2),
+            _ => None,
+        }
+    }
+
+    pub fn strip_spec(self) -> StripSpec {
+        match self {
+            FormatVersion::V1 => STRIP_V1,
+            FormatVersion::V2 => STRIP_V2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StripSpec {
+    pub data_cols: usize,
+    pub data_rows: usize,
+    pub marker: usize,
+    pub data_off: usize,
+    pub block_cols: usize,
+    pub block_rows: usize,
+    pub units_across: f64,
+    pub has_mid_markers: bool,
+}
+
+pub const STRIP_V1: StripSpec = StripSpec {
+    data_cols: DESC_COLS,
+    data_rows: DESC_ROWS,
+    marker: DESC_MARKER,
+    data_off: DESC_MARKER,
+    block_cols: DESC_BLOCK_COLS,
+    block_rows: DESC_BLOCK_ROWS,
+    units_across: DESC_UNITS_ACROSS,
+    has_mid_markers: false,
+};
+
+pub const STRIP_V2: StripSpec = StripSpec {
+    data_cols: DESC_V2_COLS,
+    data_rows: DESC_V2_ROWS,
+    marker: DESC_V2_MARKER,
+    data_off: DESC_V2_DATA_OFF,
+    block_cols: DESC_V2_BLOCK_COLS,
+    block_rows: DESC_V2_BLOCK_ROWS,
+    units_across: DESC_V2_UNITS_ACROSS,
+    has_mid_markers: true,
+};
 
 pub const SYNC_PERIOD: usize = 32; // cells between sync marks
 /// Colour calibration patches: a 4x4 square every 64 cells, offset from the sync
@@ -46,7 +120,10 @@ pub const REG_UNITS: usize = 4;
 pub const BAND_ROWS: usize = 128;
 pub const SYNC_BLOCK: usize = 4; // sync mark reserved square, in cells
 pub const RS_N: usize = 255;
-pub const BLOCK_HEADER: usize = 8; // index(3) + flags(1) + crc32c(4)
+pub const BLOCK_HEADER: usize = 8; // v1: index(3) + flags(1) + crc32c(4)
+pub const BLOCK_HEADER_V2: usize = 4; // v2: crc32c(4); index+flags derived from descriptor
+pub const TILE_W: usize = 2; // v2 byte-tile width in cells (2x4 = 8 bits = 1 GF(2^8) symbol)
+pub const TILE_H: usize = 4; // v2 byte-tile height in cells
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ecc {
@@ -68,8 +145,16 @@ impl Ecc {
     pub fn nsym(self) -> usize {
         RS_N - self.k()
     }
+    /// v1 payload bytes per codeword (`k - 8`). Prefer `payload_for` when
+    /// format version is known.
     pub fn payload(self) -> usize {
         self.k() - BLOCK_HEADER
+    }
+    pub fn payload_for(self, ver: FormatVersion) -> usize {
+        match ver {
+            FormatVersion::V1 => self.k() - BLOCK_HEADER,
+            FormatVersion::V2 => self.k() - BLOCK_HEADER_V2,
+        }
     }
     pub fn parse(s: &str) -> Option<Ecc> {
         match s.to_ascii_uppercase().as_str() {
@@ -203,6 +288,31 @@ impl Paper {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CompressionMode {
+    /// Pick the smallest of raw, deflate, and LZMA (all decodable with Python 3 stdlib).
+    #[default]
+    Auto,
+    /// RFC 1951 raw deflate only (skip if it does not shrink).
+    Deflate,
+    /// Legacy `.lzma` only (skip if it does not shrink).
+    Lzma,
+    /// Disable compression completely.
+    None,
+}
+
+impl CompressionMode {
+    pub fn parse(s: &str) -> Option<CompressionMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(CompressionMode::Auto),
+            "deflate" | "zlib" => Some(CompressionMode::Deflate),
+            "lzma" => Some(CompressionMode::Lzma),
+            "none" | "off" => Some(CompressionMode::None),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub paper: Paper,
@@ -213,6 +323,8 @@ pub struct Config {
     pub ecc: Ecc,
     pub parity_ratio: f64,
     pub ink_planes: InkPlanes,
+    pub compression: CompressionMode,
+    pub format_version: FormatVersion,
 }
 
 impl Default for Config {
@@ -229,6 +341,8 @@ impl Default for Config {
             ecc: Ecc::Q,
             parity_ratio: 0.20,
             ink_planes: InkPlanes::K,
+            compression: CompressionMode::Auto,
+            format_version: FormatVersion::V2,
         }
     }
 }
@@ -299,6 +413,7 @@ pub struct PageGeometry {
     pub cal_patches: Vec<(usize, usize, u8)>,
     pub cell_dots: u32,
     pub render_dpi: u32,
+    pub format_version: FormatVersion,
 }
 
 impl PageGeometry {
@@ -354,8 +469,12 @@ impl PageGeometry {
             )));
         }
         // The descriptor strip scales with the fiducial span, so the band it needs
-        // grows with the page. 25 mm covers A4 and Letter; A3 needs more.
-        let header_mm = (0.095 * data_w + 6.0).max(25.0);
+        // grows with the page. v2 spans the full width (255x8 data cells), roughly
+        // halving the header height compared to v1's 85x24 strip.
+        let header_mm = match cfg.format_version {
+            FormatVersion::V1 => (0.095 * data_w + 6.0).max(25.0),
+            FormatVersion::V2 => 0.070 * data_w + 1.0,
+        };
         let data_h = page_h - 2.0 * cfg.margin_mm - header_mm;
         if data_h <= 20.0 {
             return Err(LayoutError::PageTooSmall(format!(
@@ -388,7 +507,18 @@ impl PageGeometry {
         let sync_marks = sync_marks_ink(cols, rows, fid_cells, units, ink);
         let cal_patches = cal_patches_for(cols, rows, fid_cells, units, ink);
         let usable_cells = usable_cells_ink(cols, rows, fid_cells, units, ink);
-        let bands = bands_ink(cols, rows, fid_cells, units, ink, BAND_ROWS);
+        let (band_rows, bands) = match cfg.format_version {
+            FormatVersion::V1 => {
+                let br = choose_band_rows(cols, rows, fid_cells, units, ink);
+                let bs = bands_ink(cols, rows, fid_cells, units, ink, br);
+                (br, bs)
+            }
+            FormatVersion::V2 => {
+                let br = choose_band_rows_v2(cols, rows, fid_cells, units, ink);
+                let bs = bands_v2_ink(cols, rows, fid_cells, units, ink, br);
+                (br, bs)
+            }
+        };
         let codewords: usize = bands.iter().map(|b| b.codewords).sum();
         if codewords == 0 {
             return Err(LayoutError::PageTooSmall(format!(
@@ -412,12 +542,13 @@ impl PageGeometry {
             cal_patches,
             ink,
             bands,
-            band_rows: BAND_ROWS,
+            band_rows,
             usable_cells,
             codewords,
             ecc: cfg.ecc,
             cell_dots: n as u32,
             render_dpi: cfg.render_dpi,
+            format_version: cfg.format_version,
         };
 
         // The descriptor strip lives above the grid, inside the header band.
@@ -431,8 +562,16 @@ impl PageGeometry {
         Ok(geo)
     }
 
+    pub fn strip_spec(&self) -> StripSpec {
+        self.format_version.strip_spec()
+    }
+
+    pub fn payload_per_block(&self) -> usize {
+        self.ecc.payload_for(self.format_version)
+    }
+
     pub fn payload_bytes_per_page(&self) -> usize {
-        self.codewords * self.ecc.payload()
+        self.codewords * self.payload_per_block()
     }
 
     /// Registration-strip origins for colour mode, in cells.
@@ -462,7 +601,7 @@ impl PageGeometry {
     /// Descriptor-strip cell size in mm. Defined as a fraction of the fiducial
     /// span so the decoder can place the strip before it has read anything.
     pub fn desc_cell_mm(&self) -> f64 {
-        self.fid_span_mm().0 / DESC_UNITS_ACROSS
+        self.fid_span_mm().0 / self.strip_spec().units_across
     }
 
     pub fn desc_gap_cells(&self) -> f64 {
@@ -473,7 +612,7 @@ impl PageGeometry {
     pub fn desc_top_mm(&self) -> f64 {
         let ds = self.desc_cell_mm();
         let fid_centre_y = self.grid_y_mm + (self.fid_cells as f64 / 2.0) * self.cell_mm;
-        fid_centre_y - (DESC_BLOCK_ROWS as f64 + self.desc_gap_cells()) * ds
+        fid_centre_y - (self.strip_spec().block_rows as f64 + self.desc_gap_cells()) * ds
     }
 
     pub fn desc_left_mm(&self) -> f64 {
@@ -483,19 +622,20 @@ impl PageGeometry {
     /// Descriptor strip corner-marker centres, in the fiducial frame (u, v).
     /// (0,0) is the top-left fiducial centre; (1,1) the bottom-right.
     pub fn desc_markers_uv(&self) -> [(f64, f64); 4] {
+        let spec = self.strip_spec();
         let (wf, hf) = self.fid_span_mm();
         let ds = self.desc_cell_mm();
         let du = ds / wf;
         let dv = ds / hf;
-        let top = -(DESC_BLOCK_ROWS as f64 + self.desc_gap_cells()) * dv;
-        let m = DESC_MARKER as f64 / 2.0;
+        let top = -(spec.block_rows as f64 + self.desc_gap_cells()) * dv;
+        let m = spec.marker as f64 / 2.0;
         [
             (m * du, top + m * dv),
-            ((DESC_BLOCK_COLS as f64 - m) * du, top + m * dv),
-            (m * du, top + (DESC_BLOCK_ROWS as f64 - m) * dv),
+            ((spec.block_cols as f64 - m) * du, top + m * dv),
+            (m * du, top + (spec.block_rows as f64 - m) * dv),
             (
-                (DESC_BLOCK_COLS as f64 - m) * du,
-                top + (DESC_BLOCK_ROWS as f64 - m) * dv,
+                (spec.block_cols as f64 - m) * du,
+                top + (spec.block_rows as f64 - m) * dv,
             ),
         ]
     }
@@ -731,8 +871,36 @@ pub struct Band {
     pub row0: usize,
     pub row1: usize,
     pub cells: usize,
+    /// Complete aligned `TILE_W x TILE_H` (2x4) unreserved byte-tiles in this band
+    /// (v2 only; 0 in v1).
+    pub tiles: usize,
     pub codewords: usize,
     pub first_cw: usize,
+}
+
+/// True when the `TILE_W x TILE_H` (2x4) byte-tile at `(tx, ty)` lies inside the
+/// grid and contains no reserved structural cells.
+#[inline]
+pub fn tile_is_free(
+    cols: usize,
+    rows: usize,
+    f: usize,
+    unit: usize,
+    ink: InkPlanes,
+    tx: usize,
+    ty: usize,
+) -> bool {
+    if tx + TILE_W > cols || ty + TILE_H > rows {
+        return false;
+    }
+    for dy in 0..TILE_H {
+        for dx in 0..TILE_W {
+            if is_reserved_ink(cols, rows, f, unit, ink, tx + dx, ty + dy) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Bands for a grid, derived from descriptor fields alone so the encoder and the
@@ -741,10 +909,8 @@ pub fn bands_for(cols: usize, rows: usize, f: usize, band_rows: usize) -> Vec<Ba
     bands_ink(cols, rows, f, 0, InkPlanes::K, band_rows)
 }
 
-/// Bands for a grid. In colour mode a band's codewords divide evenly across the
-/// three ink planes, because a plane owns its codewords outright (PLAN.md 18.3):
-/// a faded plane then erases one third of the blocks instead of putting a wrong
-/// bit in every one of them.
+/// Bands for a v1 grid. In colour mode a band's codewords divide evenly across the
+/// active ink planes, because a plane owns its codewords outright (PLAN.md 18.3).
 pub fn bands_ink(
     cols: usize,
     rows: usize,
@@ -773,6 +939,7 @@ pub fn bands_ink(
             row0: r,
             row1: r1,
             cells,
+            tiles: 0,
             codewords,
             first_cw,
         });
@@ -782,12 +949,217 @@ pub fn bands_ink(
     out
 }
 
-/// Per-band interleave coefficients. Both sides derive these from the band's own
-/// cell count, so only the page-level seed has to travel in the descriptor.
+/// Bands for a v2 grid using aligned `2x4` byte-tiles (8 cells = 1 GF(2^8) symbol).
+///
+/// Band heights are multiples of `TILE_H` (4 rows) so tiles never straddle band
+/// boundaries, and every sync mark (`4x4` on period 32) and calibration patch
+/// (`4x4` on period 64, offset 16) aligns exactly on tile boundaries.
+pub fn bands_v2_ink(
+    cols: usize,
+    rows: usize,
+    f: usize,
+    unit: usize,
+    ink: InkPlanes,
+    band_rows: usize,
+) -> Vec<Band> {
+    let planes = ink.count();
+    let br = (band_rows / TILE_H).max(1) * TILE_H;
+    let mut out = Vec::new();
+    let mut first_cw = 0usize;
+    let mut r = 0usize;
+    while r < rows {
+        let r1 = (r + br).min(rows);
+        let mut tiles = 0usize;
+        let mut ty = r;
+        while ty + TILE_H <= r1 {
+            let mut tx = 0usize;
+            while tx + TILE_W <= cols {
+                if tile_is_free(cols, rows, f, unit, ink, tx, ty) {
+                    tiles += 1;
+                }
+                tx += TILE_W;
+            }
+            ty += TILE_H;
+        }
+        let codewords = (tiles / RS_N) * planes;
+        out.push(Band {
+            row0: r,
+            row1: r1,
+            cells: tiles * 8,
+            tiles,
+            codewords,
+            first_cw,
+        });
+        first_cw += codewords;
+        r = r1;
+    }
+    out
+}
+
+/// Choose a band height near `BAND_ROWS` (96..=160) that minimises the
+/// partial-codeword cells discarded at each band boundary (v1).
+pub fn choose_band_rows(cols: usize, rows: usize, f: usize, unit: usize, ink: InkPlanes) -> usize {
+    if rows <= 96 {
+        return BAND_ROWS;
+    }
+    let planes = ink.count();
+    let mut prefix = Vec::with_capacity(rows + 1);
+    prefix.push(0usize);
+    let mut acc = 0usize;
+    for y in 0..rows {
+        for x in 0..cols {
+            if !is_reserved_ink(cols, rows, f, unit, ink, x, y) {
+                acc += 1;
+            }
+        }
+        prefix.push(acc);
+    }
+
+    let eval = |br: usize| -> usize {
+        let mut cw = 0usize;
+        let mut r = 0usize;
+        while r < rows {
+            let r1 = (r + br).min(rows);
+            let cells = prefix[r1] - prefix[r];
+            cw += (cells / (RS_N * 8)) * planes;
+            r = r1;
+        }
+        cw
+    };
+
+    let mut best_br = BAND_ROWS;
+    let mut best_cw = eval(BAND_ROWS);
+    for br in 96..=160 {
+        let cw = eval(br);
+        if cw > best_cw || (cw == best_cw && br.abs_diff(BAND_ROWS) < best_br.abs_diff(BAND_ROWS)) {
+            best_cw = cw;
+            best_br = br;
+        }
+    }
+    best_br
+}
+
+/// Choose a 4-row-aligned band height in `96..=160` maximising complete `2x4`
+/// tile codewords per sheet (v2).
+pub fn choose_band_rows_v2(
+    cols: usize,
+    rows: usize,
+    f: usize,
+    unit: usize,
+    ink: InkPlanes,
+) -> usize {
+    if rows <= 96 {
+        return BAND_ROWS;
+    }
+    let planes = ink.count();
+    let nquads = rows / TILE_H;
+    let mut prefix = Vec::with_capacity(nquads + 1);
+    prefix.push(0usize);
+    let mut acc = 0usize;
+    for q in 0..nquads {
+        let ty = q * TILE_H;
+        let mut tx = 0usize;
+        while tx + TILE_W <= cols {
+            if tile_is_free(cols, rows, f, unit, ink, tx, ty) {
+                acc += 1;
+            }
+            tx += TILE_W;
+        }
+        prefix.push(acc);
+    }
+
+    let eval = |br: usize| -> usize {
+        let bq = br / TILE_H;
+        let mut cw = 0usize;
+        let mut q = 0usize;
+        while q < nquads {
+            let q1 = (q + bq).min(nquads);
+            let tiles = prefix[q1] - prefix[q];
+            cw += (tiles / RS_N) * planes;
+            q = q1;
+        }
+        cw
+    };
+
+    let mut best_br = BAND_ROWS;
+    let mut best_cw = eval(BAND_ROWS);
+    for br in (96..=160).step_by(TILE_H) {
+        let cw = eval(br);
+        if cw > best_cw || (cw == best_cw && br.abs_diff(BAND_ROWS) < best_br.abs_diff(BAND_ROWS)) {
+            best_cw = cw;
+            best_br = br;
+        }
+    }
+    best_br
+}
+
+/// Per-band interleave coefficients for v1 bit-level interleaving.
 pub fn band_interleave(band: &Band, index: usize, seed: u32) -> (u64, u64) {
     let a = choose_interleave_a(band.cells) as u64;
     let b = (seed as u64).wrapping_add(index as u64 * 7919) % band.cells.max(1) as u64;
     (a, b)
+}
+
+/// Per-band interleave coefficients for v2 `2x4` byte-tile interleaving.
+pub fn band_tile_interleave(band: &Band, index: usize, seed: u32) -> (u64, u64) {
+    let a = choose_interleave_a(band.tiles) as u64;
+    let b = (seed as u64).wrapping_add(index as u64 * 7919) % band.tiles.max(1) as u64;
+    (a, b)
+}
+
+/// Codeword slots of a page, ordered so consecutive blocks spread across the
+/// ink planes and the interleave bands. Shared by encoder and v2 decoder.
+pub fn codeword_order(bands: &[Band], planes: usize) -> Vec<usize> {
+    let planes = planes.max(1);
+    let total: usize = bands.iter().map(|b| b.codewords).sum();
+    let max_per = bands
+        .iter()
+        .map(|b| b.codewords / planes)
+        .max()
+        .unwrap_or(0);
+    let mut order = Vec::with_capacity(total);
+    for j in 0..max_per {
+        for band in bands {
+            let per = band.codewords / planes;
+            if j < per {
+                for p in 0..planes {
+                    order.push(band.first_cw + p * per + j);
+                }
+            }
+        }
+    }
+    debug_assert_eq!(order.len(), total);
+    order
+}
+
+/// Deterministic printed block sequence `(block_index, flags)` derived solely
+/// from FEC parameters (`total_data`, `group_data`, `group_parity`).
+/// Used by both `doc::encode` and v2 implicit-index decoding.
+pub fn sequence_block_map(
+    total_data: usize,
+    group_data: usize,
+    group_parity: usize,
+) -> Vec<(u32, u8)> {
+    let gd = group_data.max(1);
+    let groups = total_data.div_ceil(gd);
+    let mut out = Vec::with_capacity(total_data + groups * group_parity);
+    let per_group: Vec<usize> = (0..groups)
+        .map(|g| ((g + 1) * gd).min(total_data) - g * gd)
+        .collect();
+    let longest = per_group.iter().copied().max().unwrap_or(0) + group_parity;
+    for t in 0..longest {
+        for (g, &dn) in per_group.iter().enumerate() {
+            if t < dn {
+                out.push(((g * gd + t) as u32, 0));
+            } else if t - dn < group_parity {
+                out.push((
+                    (total_data + g * group_parity + (t - dn)) as u32,
+                    crate::block::FLAG_PARITY,
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Usable payload cells for a grid, from descriptor fields alone.
